@@ -2774,31 +2774,41 @@ function rcCapture(c) {
   const heldButtons = () => c.sender.held().filter(([k]) => k === 'b').map(([, b]) => b);
   c.over = tile.matches(':hover');
 
+  // A side button that is my push-to-talk key stays mine: holding it to talk
+  // shouldn't also press Back or Forward on their PC.
+  const pttButton = (b) => (b === 3 || b === 4) && pttOn() && prefs.pttKey === (b === 3 ? 'Mouse4' : 'Mouse5');
+  const isHeld = (b) => heldButtons().includes(b);
+
   // Mouse over the picture. The tile's own click / double-click (enlarge, full
   // screen) mustn't fire while my clicks are meant for their PC.
+  // Returns whether the pointer is on their picture: in Pointer mode, not over
+  // the black bars around it, where a press would land wherever their pointer
+  // was last.
   const sendMove = (e) => {
     if (c.mode === 'game') {
-      if (!locked()) return;
+      if (!locked()) return false;
       // Each coalesced event carries its own movement; the sum is the full step.
       const list = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       let dx = 0, dy = 0;
       if (list.length) for (const x of list) { dx += x.movementX; dy += x.movementY; }
       else { dx = e.movementX; dy = e.movementY; }
       if (dx || dy) push(['r', dx, dy]);
-      return;
+      return true;
     }
     const pt = GSRemote.videoPoint(e.clientX, e.clientY, video.getBoundingClientRect(), video.videoWidth, video.videoHeight);
     if (pt) push(['m', pt.x, pt.y]); // over the black bars: no move at all
+    return !!pt;
   };
   video.addEventListener('pointermove', (e) => {
     if (!live()) return;
-    sendMove(e);
+    const onPicture = sendMove(e);
     // A second button pressed or released while another is held shows up only
-    // here; send it when it differs from what their PC has.
-    if (e.button >= 0 && e.button <= 4) {
+    // here; send it when it differs from what their PC has (a press only over
+    // the picture itself).
+    if (e.button >= 0 && e.button <= 4 && !pttButton(e.button)) {
       const down = e.buttons & RC_BUTTON_BITS[e.button] ? 1 : 0;
-      const held = heldButtons().includes(e.button) ? 1 : 0;
-      if (down !== held) push(['b', e.button, down]);
+      const held = isHeld(e.button) ? 1 : 0;
+      if (down !== held && (!down || onPicture)) push(['b', e.button, down]);
     }
     // A button let go where I couldn't see it (its pointerup went elsewhere)
     // is no longer in e.buttons: let it go there too.
@@ -2807,7 +2817,7 @@ function rcCapture(c) {
     }
   }, opts);
   video.addEventListener('pointerdown', (e) => {
-    if (!live() || e.button < 0 || e.button > 4) return;
+    if (!live() || e.button < 0 || e.button > 4 || pttButton(e.button)) return;
     e.preventDefault(); // no text selection, middle-click scrolling or focus change here
     e.stopPropagation();
     // That also keeps focus where it was, say on the tile's volume slider or a
@@ -2815,24 +2825,36 @@ function rcCapture(c) {
     // means my keys are for their PC now, so let go of that field.
     const a = document.activeElement;
     if (a && a !== document.body && !video.contains(a) && typeof a.blur === 'function') a.blur();
+    if (!sendMove(e)) return; // over the black bars: no click on their PC at all
     // Keep getting this pointer's events if it leaves the picture with a button held.
     if (!locked()) { try { video.setPointerCapture(e.pointerId); } catch { /* ignore */ } }
-    sendMove(e); // press where the pointer is now
-    push(['b', e.button, 1]);
+    push(['b', e.button, 1]); // where the pointer is now
   }, opts);
   video.addEventListener('pointerup', (e) => {
     if (!live() || e.button < 0 || e.button > 4) return;
     e.preventDefault();
     e.stopPropagation();
-    push(['b', e.button, 0]);
+    if (isHeld(e.button)) push(['b', e.button, 0]); // (a press over the bars never went)
   }, opts);
-  for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup']) {
+  for (const type of ['click', 'dblclick', 'auxclick']) {
     video.addEventListener(type, (e) => { if (live()) { e.preventDefault(); e.stopPropagation(); } }, opts);
+  }
+  // Push-to-talk on a side button listens for these on the document: let them
+  // through, or a release over the picture would leave my mic on. Only the
+  // click events above can enlarge or full-screen the tile.
+  for (const type of ['mousedown', 'mouseup']) {
+    video.addEventListener(type, (e) => {
+      if (!live()) return;
+      e.preventDefault(); // (no Back or Forward navigation either)
+      if (e.button !== 3 && e.button !== 4) e.stopPropagation();
+    }, opts);
   }
   video.addEventListener('contextmenu', (e) => { if (live()) e.preventDefault(); }, opts);
   video.addEventListener('wheel', (e) => {
     if (!live()) return;
     e.preventDefault(); // no page scroll or zoom here
+    // Over the black bars it would scroll wherever their pointer was last.
+    if (c.mode !== 'game' && !GSRemote.videoPoint(e.clientX, e.clientY, video.getBoundingClientRect(), video.videoWidth, video.videoHeight)) return;
     const [dx, dy] = c.wheel.add(e.deltaX, e.deltaY, e.deltaMode);
     if (dx || dy) push(['w', dx, dy]); // nothing until a whole notch has added up
   }, { signal: ac.signal, capture: true, passive: false });
@@ -2865,7 +2887,15 @@ function rcCapture(c) {
   // Switching away (Alt+Tab) or hiding the window: the key-up would never reach me.
   window.addEventListener('blur', () => { if (live()) c.sender.releaseAll(); }, { signal: ac.signal });
   document.addEventListener('visibilitychange', () => { if (live() && document.hidden) c.sender.releaseAll(); }, { signal: ac.signal });
-  document.addEventListener('fullscreenchange', () => { if (live()) rcKeyboardLock(full()); }, { signal: ac.signal });
+  let wasFull = full();
+  document.addEventListener('fullscreenchange', () => {
+    if (!live()) return;
+    rcKeyboardLock(full());
+    // Holding Esc is what leaves keyboard-locked full screen, and its key-up then
+    // may never reach me: let go of everything there.
+    if (wasFull && !full()) c.sender.releaseAll();
+    wasFull = full();
+  }, { signal: ac.signal });
   // Esc (a browser rule) or losing focus unlocks the pointer: back to Pointer mode.
   document.addEventListener('pointerlockchange', () => {
     if (!live()) return;
