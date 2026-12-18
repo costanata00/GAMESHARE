@@ -1230,6 +1230,9 @@ function wireConn(conn, outgoing) {
         try { conn.close(); } catch { /* ignore */ }
         return;
       }
+      // The old link's 'close' is ignored below, so end any remote control now:
+      // none is carried across a link replacement (Task 5: do the same for the controller).
+      rcPeerGone(p.id);
       p.conn = conn; // first, so the old link's 'close' is ignored
       try { old.close(); } catch { /* ignore */ }
     }
