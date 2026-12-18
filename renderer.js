@@ -2433,6 +2433,22 @@ function stopShare() {
 const RC = GSRemote.RC;
 let rcAskTimer = null; // gives up on an unanswered request
 let rcLive = null;     // { peerId, sid } once the helper runs and the banner shows
+let rcEls = null;      // the request card and banner, and their parts (see rcInit)
+
+// The request card can pop up under a click meant for something else, or swap
+// to another friend's request just as I read the first. So Allow only works a
+// moment after the card (or the friend on it) appeared, and only for a press
+// that started on it while it worked.
+const RC_ARM_MS = 800;
+let rcArm = { key: null, host: null, timer: null }; // the request and place Allow was armed for
+let rcAllowPress = false; // the latest pointer press started on the working Allow button
+
+// After I say no, let a request run out, or a friend withdraws one, their next
+// requests are turned away quietly for a moment, so a friend can't make the
+// card pop up again and again (hoping for a slip).
+const RC_COOL_MS = 5000;
+const rcCool = new Map(); // peer id -> performance.now() until which they get 'busy'
+const rcCoolDown = (id) => rcCool.set(id, performance.now() + RC_COOL_MS);
 
 // The controller picks a random 8-character id per request; anything that
 // isn't a short string is not one of ours.
@@ -2462,15 +2478,43 @@ function rcInit() {
   // The kill switch: main has already stopped the helper, this tidies up and tells the friend.
   window.gameshare.onRcKill(() => rcStopHost('kill'));
   window.gameshare.onRcGone(() => rcStopHost('helper-gone'));
-  $('#rcAllow').addEventListener('click', () => rcAnswer(true));
-  $('#rcDeny').addEventListener('click', () => rcAnswer(false));
-  $('#rcStop').addEventListener('click', () => rcStopHost('button'));
+  // Kept as references: while a screen is full screen the cards live inside it
+  // (anything else is hidden then), and that tile may go away with them inside.
+  rcEls = {
+    stage: $('#stage'), ask: $('#rcAsk'), askText: $('#rcAskText'), allow: $('#rcAllow'), deny: $('#rcDeny'),
+    banner: $('#rcBanner'), bannerText: $('#rcBannerText'), stop: $('#rcStop')
+  };
+  const { allow } = rcEls;
+  allow.disabled = true;
+  document.addEventListener('pointerdown', (e) => {
+    rcAllowPress = !allow.disabled && allow.contains(e.target);
+  }, true);
+  allow.addEventListener('click', (e) => {
+    // detail 0: Enter or Space on the button, which only a deliberate Tab reaches
+    // (the card never takes focus).
+    const ok = !allow.disabled && (rcAllowPress || e.detail === 0);
+    rcAllowPress = false;
+    if (ok) rcAnswer(true);
+  });
+  rcEls.deny.addEventListener('click', () => rcAnswer(false));
+  rcEls.stop.addEventListener('click', () => rcStopHost('button'));
+  for (const card of [rcEls.ask, rcEls.banner]) {
+    // Inside a full-screen tile, clicking the card mustn't enlarge or leave full screen.
+    for (const type of ['click', 'dblclick', 'pointerdown']) {
+      card.addEventListener(type, (e) => { if (card.parentNode !== rcEls.stage) e.stopPropagation(); });
+    }
+  }
+  document.addEventListener('fullscreenchange', rcRender);
 }
 
 function rcOnRequest(p, msg) {
   if (!p.greeted) return;
   const deny = (why) => send(p, { type: 'rc-deny', sid: msg.sid, why });
-  if (!state.rc.supported || !state.screen || !state.shareSource) { deny('unsupported'); return; }
+  // (a friend who closed my screen, or whose link is down, can't see what they'd drive)
+  if (!state.rc.supported || !state.screen || !state.shareSource || p.unwatched || p.lost) { deny('unsupported'); return; }
+  const cool = rcCool.get(p.id);
+  if (cool && performance.now() < cool) { deny('busy'); return; } // no card, no sound
+  rcCool.delete(p.id);
   // One at a time, and never a prompt during a session: the controller could click it.
   if (state.rc.host.request(p.id, msg.sid, performance.now()) === 'busy') { deny('busy'); return; }
   clearTimeout(rcAskTimer);
@@ -2490,6 +2534,7 @@ function rcExpire() {
     if (pend) rcAskTimer = setTimeout(rcExpire, Math.max(50, RC.REQUEST_TIMEOUT_MS - (performance.now() - pend.at)));
     return;
   }
+  rcCoolDown(r.peerId);
   const p = state.peers.get(r.peerId);
   if (p) send(p, { type: 'rc-deny', sid: r.sid, why: 'timeout' });
   rcRender();
@@ -2514,7 +2559,7 @@ async function rcAnswer(allow) {
   rcRender();
   if (!r) return; // already answered, expired or withdrawn
   const deny = (why) => { const p = state.peers.get(r.peerId); if (p) send(p, { type: 'rc-deny', sid: r.sid, why }); };
-  if (!allow) { deny('denied'); return; }
+  if (!allow) { rcCoolDown(r.peerId); deny('denied'); return; }
   let ok = false;
   try { ok = await window.gameshare.rcStart(state.shareSource); } catch (e) { console.warn('rcStart', e); }
   // The session may have ended while the helper was starting (friend left, share stopped).
@@ -2539,7 +2584,7 @@ async function rcAnswer(allow) {
 // rc-end from a friend: they withdrew their request, or stopped controlling.
 function rcOnEnd(p, msg) {
   const pend = state.rc.host.pending();
-  if (pend && pend.peerId === p.id && pend.sid === msg.sid) rcCancelAsk(null);
+  if (pend && pend.peerId === p.id && pend.sid === msg.sid) { rcCoolDown(p.id); rcCancelAsk(null); }
   else if (state.rc.host.accepts(p.id, msg.sid)) rcStopHost('remote');
 }
 
@@ -2577,22 +2622,36 @@ function rcStopHost(reason) {
 
 // The request card and the "being controlled" banner, from the session state.
 function rcRender() {
+  if (!rcEls) return;
+  const { stage, ask, allow, banner } = rcEls;
+  // A full-screen screen hides everything else, so the cards go inside it.
+  const host = document.fullscreenElement || stage;
+  if (ask.parentNode !== host || banner.parentNode !== host) {
+    if (host === stage) stage.prepend(ask, banner); else host.append(ask, banner);
+  }
   const pend = state.rc.host.pending();
-  const ask = $('#rcAsk');
   ask.classList.toggle('hidden', !pend);
   if (pend) {
     ask.style.setProperty('--pc', colorOf(pend.peerId));
-    $('#rcAskText').textContent = tr('{name} wants to control your PC', { name: rcName(pend.peerId) });
-    $('#rcAllow').textContent = tr('Allow');
-    $('#rcDeny').textContent = tr('Deny');
+    rcEls.askText.textContent = tr('{name} wants to control your PC', { name: rcName(pend.peerId) });
+    allow.textContent = tr('Allow');
+    rcEls.deny.textContent = tr('Deny');
+  }
+  // Newly shown, moved, or now another request: Allow waits a moment again.
+  const key = pend ? pend.peerId + ' ' + pend.sid : null;
+  if (key !== rcArm.key || (key && host !== rcArm.host)) {
+    clearTimeout(rcArm.timer);
+    rcArm = { key, host, timer: null };
+    allow.disabled = true;
+    rcAllowPress = false;
+    if (key) rcArm.timer = setTimeout(() => { if (rcArm.key === key) allow.disabled = false; }, RC_ARM_MS);
   }
   const live = rcLive && state.rc.host.accepts(rcLive.peerId, rcLive.sid) ? rcLive : null;
-  const banner = $('#rcBanner');
   banner.classList.toggle('hidden', !live);
   if (live) {
     banner.style.setProperty('--pc', colorOf(live.peerId));
-    $('#rcBannerText').textContent = tr('{name} is controlling your PC', { name: rcName(live.peerId) });
-    $('#rcStop').textContent = tr('Stop control');
+    rcEls.bannerText.textContent = tr('{name} is controlling your PC', { name: rcName(live.peerId) });
+    rcEls.stop.textContent = tr('Stop control');
   }
 }
 
