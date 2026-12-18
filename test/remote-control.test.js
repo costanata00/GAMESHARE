@@ -103,6 +103,24 @@ test('sender: coalesces moves, sums relative moves, keeps order of the rest', ()
   tick();
   assert.deepStrictEqual(sent, [[['m', 0.2, 0.2], ['b', 0, 1], ['r', 4, 3]]]);
 });
+test('sender: a fast flick is never clamped away, however it adds up', () => {
+  const sent = [];
+  const s = R.createSender((e) => sent.push(e), () => {});
+  // Sums that would pass ±2000 start a new relative move instead.
+  s.push(['r', 1500, -10]); s.push(['r', 400, -10]); s.push(['r', 300, 0]); s.push(['r', -50, -2500]);
+  // A single step bigger than the clamp is cut into pieces that fit.
+  s.push(['b', 0, 1]); s.push(['r', 4500, -100]);
+  s.flush();
+  const batch = sent[0];
+  assert.deepStrictEqual(batch, [
+    ['r', 1900, -20], ['r', 300, 0], ['r', -50, -2000], ['r', 0, -500],
+    ['b', 0, 1], ['r', 2000, -100], ['r', 2000, 0], ['r', 500, 0]
+  ]);
+  // Nothing is lost on the way to the helper: the lines add up to what was pushed.
+  const lines = R.toHelperLines(batch).filter((l) => l[0] === 'r').map((l) => l.split(' ').slice(1).map(Number));
+  assert.deepStrictEqual(lines.reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]), [1500 + 400 + 300 - 50 + 4500, -10 - 10 - 2500 - 100]);
+  assert.ok(lines.every(([x, y]) => Math.abs(x) <= 2000 && Math.abs(y) <= 2000));
+});
 test('sender: a move never jumps over a button press; schedules once per batch', () => {
   const sent = []; const calls = [];
   const s = R.createSender((e) => sent.push(e), (fn, ms) => calls.push([fn, ms]));

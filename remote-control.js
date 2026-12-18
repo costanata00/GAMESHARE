@@ -219,6 +219,28 @@
       else down.delete(id);
     }
 
+    // Relative moves are summed into the queued one before them, but each 'r' is
+    // clamped to ±MOVE_CLAMP on the way to the helper: a fast flick in Game mouse
+    // would lose everything past that. So a sum that would not fit starts a new
+    // 'r', and a single step that big is cut into pieces that each fit.
+    const fits = (n) => Math.abs(n) <= MOVE_CLAMP;
+    function pushRelative(dx, dy) {
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+      const last = queue.length ? queue[queue.length - 1] : null;
+      if (last && last[0] === 'r' && fits(last[1] + dx) && fits(last[2] + dy)) {
+        queue[queue.length - 1] = ['r', last[1] + dx, last[2] + dy];
+        return;
+      }
+      // At most MAX_EVENTS pieces: no real mouse moves that far between two events.
+      for (let n = 0; (dx || dy) && n < RC.MAX_EVENTS; n++) {
+        const px = Math.max(-MOVE_CLAMP, Math.min(MOVE_CLAMP, dx));
+        const py = Math.max(-MOVE_CLAMP, Math.min(MOVE_CLAMP, dy));
+        queue.push(['r', px, py]);
+        dx -= px;
+        dy -= py;
+      }
+    }
+
     function push(ev) {
       if (!Array.isArray(ev)) return;
       track(ev);
@@ -230,9 +252,8 @@
         while (i >= 0 && queue[i][0] === 'r') i--;
         if (i >= 0 && queue[i][0] === 'm') queue[i] = ev;
         else queue.push(ev);
-      } else if (t === 'r' && queue.length && queue[queue.length - 1][0] === 'r') {
-        const last = queue[queue.length - 1];
-        queue[queue.length - 1] = ['r', last[1] + ev[1], last[2] + ev[2]];
+      } else if (t === 'r') {
+        pushRelative(ev[1], ev[2]);
       } else {
         queue.push(ev);
       }
