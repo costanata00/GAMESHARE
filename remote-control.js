@@ -256,6 +256,17 @@
     };
   }
 
+  // A wheel event's delta -> whole notches for 'w' (positive = down/right, as in
+  // the DOM). deltaMode 0 is pixels (about 100 per notch), 1 is lines (3 per
+  // notch), 2 is pages. Any movement counts as at least one notch, so a small
+  // delta is never lost to rounding.
+  function wheelNotches(delta, deltaMode) {
+    if (!Number.isFinite(delta) || delta === 0) return 0;
+    const per = deltaMode === 1 ? 3 : deltaMode === 2 ? 1 : 100;
+    const n = Math.ceil(Math.abs(delta) / per);
+    return delta < 0 ? -n : n;
+  }
+
   // Which part of the desktop the helper maps 'm' moves onto, as its command-line
   // arguments. A shared screen becomes that monitor's rectangle in physical pixels
   // (the helper is DPI aware, Electron's bounds are not, hence toPhysical); a
@@ -277,5 +288,5 @@
     return ['screen'].concat(box.map(String));
   }
 
-  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender, targetFromSource };
+  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender, wheelNotches, targetFromSource };
 });

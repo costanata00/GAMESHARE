@@ -167,7 +167,8 @@ const state = {
   quietUntil: 0,        // no "joined" toasts until then (friends reconnecting after my restart)
   cinema: null,         // cinema mode: the id of the friend's screen that fills the window
   shareSource: null,    // capture id of what I'm sharing (remote control aims its input at it)
-  rc: { supported: false, host: GSRemote.createHost() } // a friend controlling my PC (see "remote control (sharer)")
+  rc: { supported: false, host: GSRemote.createHost() }, // a friend controlling my PC (see "remote control (sharer)")
+  rcCtl: null           // me controlling a friend's PC (see "remote control (controller)")
 };
 
 const roomId = () => (state.code ? ROOM_PREFIX + state.code : '');
@@ -1230,8 +1231,8 @@ function wireConn(conn, outgoing) {
         try { conn.close(); } catch { /* ignore */ }
         return;
       }
-      // The old link's 'close' is ignored below, so end any remote control now:
-      // none is carried across a link replacement (Task 5: do the same for the controller).
+      // The old link's 'close' is ignored below, so end any remote control now,
+      // mine of their PC and theirs of mine: none is carried across a link replacement.
       rcPeerGone(p.id);
       p.conn = conn; // first, so the old link's 'close' is ignored
       try { old.close(); } catch { /* ignore */ }
@@ -1559,6 +1560,7 @@ function onMessage(conn, msg) {
       if (typeof msg.device === 'string') p.device = msg.device.slice(0, 16);
       dropOldCopies(p);
       if (restarted) freshStart(p);
+      rcReadState(p, msg);
       // Their share ended while we couldn't hear about it.
       if (!p.sharing) {
         p.hidden = false;
@@ -1673,6 +1675,7 @@ function onMessage(conn, msg) {
       noteSharing(p, !!msg.sharing);
       if (!p.sharing) p.hidden = false;
       setScreenMode(p, msg.sharing ? modeOf(msg) : 'game');
+      rcReadState(p, msg);
       checkColorClash();
       renderPeople();
       break;
@@ -1722,7 +1725,8 @@ function onMessage(conn, msg) {
       if (audioLead(p) !== before) applyScreenBuffer(p);
       break;
     }
-    // Remote control of my PC (see "remote control (sharer)").
+    // Remote control of my PC (see "remote control (sharer)"); rc-end can also
+    // be the sharer ending mine of theirs.
     case 'rc-request': {
       if (rcSidOk(msg.sid)) rcOnRequest(p, msg);
       break;
@@ -1734,7 +1738,16 @@ function onMessage(conn, msg) {
       break;
     }
     case 'rc-end': {
-      if (rcSidOk(msg.sid)) rcOnEnd(p, msg);
+      if (rcSidOk(msg.sid)) { rcOnEnd(p, msg); rcCtlOnEnd(p, msg); }
+      break;
+    }
+    // Answers to my request to control their PC (see "remote control (controller)").
+    case 'rc-grant': {
+      if (rcSidOk(msg.sid)) rcOnGrant(p, msg);
+      break;
+    }
+    case 'rc-deny': {
+      if (rcSidOk(msg.sid)) rcOnDeny(p, msg);
       break;
     }
     // This friend now holds the room ID for newcomers.
@@ -2497,7 +2510,7 @@ async function rcAnswer(allow) {
     deny('unsupported');
     toast(tr('Couldn’t start remote control on this PC.'), 'err');
     broadcast(myState());
-    pushOverlay();
+    renderPeople(); // the "controlling your PC" tag (also updates the overlay)
     return;
   }
   rcLive = r;
@@ -2505,7 +2518,7 @@ async function rcAnswer(allow) {
   if (p) send(p, { type: 'rc-grant', sid: r.sid });
   rcRender();
   broadcast(myState());
-  pushOverlay();
+  renderPeople(); // the "controlling your PC" tag (also updates the overlay)
 }
 
 // rc-end from a friend: they withdrew their request, or stopped controlling.
@@ -2515,8 +2528,10 @@ function rcOnEnd(p, msg) {
   else if (state.rc.host.accepts(p.id, msg.sid)) rcStopHost('remote');
 }
 
-// A friend left, dropped or restarted: what they asked for or held goes with them.
+// A friend left, dropped or restarted: what they asked for or held goes with
+// them, and so does my request for (or control of) their PC.
 function rcPeerGone(id) {
+  if (rcCtlOn(id)) rcStopController(true);
   const pend = state.rc.host.pending();
   if (pend && pend.peerId === id) rcCancelAsk(null);
   const act = state.rc.host.active();
@@ -2540,7 +2555,7 @@ function rcStopHost(reason) {
   if (p && reason !== 'remote' && reason !== 'peer-gone') send(p, { type: 'rc-end', sid: s.sid });
   rcRender();
   broadcast(myState());
-  pushOverlay();
+  renderPeople(); // the "controlling your PC" tag (also updates the overlay)
   if (wasLive) toast(tr('Remote control ended'));
 }
 
@@ -2571,6 +2586,319 @@ function rcOverlayLine() {
   if (!act) return null;
   const name = rcName(act.peerId);
   return { key: act.peerId, name, color: colorOf(act.peerId), text: tr('{name} is controlling your PC', { name }) };
+}
+
+/* ------------------------------------------------------------ remote control (controller)
+ * On a friend's screen that can be controlled (they're on Windows, see p.rc)
+ * I can ask to drive their PC. Once they allow it, what I do over their
+ * picture goes to them: the pointer, clicks, the wheel, and keys while my
+ * pointer is over that screen (or it's full screen). Everything held is let
+ * go when the session ends, when GameShare loses focus, or when the window is
+ * hidden, so nothing stays pressed on their PC.
+ *
+ * state.rcCtl: { peerId, sid, phase: 'asking' | 'active', sender, mode:
+ * 'pointer' | 'game', timer, ac, over } or null. ac removes every input
+ * listener of the session at once; over: my pointer is on that screen. */
+
+// DOM button number -> its bit in PointerEvent.buttons (a second button
+// pressed while one is down only shows up there, on a pointermove).
+const RC_BUTTON_BITS = [1, 4, 2, 8, 16];
+
+const rcCtlOn = (id) => !!state.rcCtl && state.rcCtl.peerId === id;
+const rcMyId = () => (state.peer ? state.peer.id : null);
+// A friend's screen I may ask for: they can be controlled and nobody else is at it.
+const rcCanAsk = (p) => !!p && !!p.rc && (!p.rcBy || p.rcBy === rcMyId());
+
+// The rc and rcBy fields of a friend's hello or state.
+function rcReadState(p, msg) {
+  p.rc = !!msg.rc;
+  p.rcBy = typeof msg.rcBy === 'string' ? msg.rcBy.slice(0, 64) : null;
+  const c = state.rcCtl;
+  // They ended it (or can't be controlled any more) without a word reaching me:
+  // their state is the truth, so stop sending.
+  if (c && c.peerId === p.id && c.phase === 'active' && (!p.rc || p.rcBy !== rcMyId())) {
+    rcStopController(false);
+    toast(tr('Remote control ended'));
+  }
+  rcRenderTile(p.id);
+}
+
+function rcTileClick(id) {
+  if (rcCtlOn(id)) { rcStopController(true); return; } // cancel the request, or stop controlling
+  rcAsk(id);
+}
+
+function rcAsk(id) {
+  const p = state.peers.get(id);
+  if (!p || !p.greeted || !rcCanAsk(p) || !tiles.has(id)) return;
+  rcStopController(true); // one at a time on my side too
+  const sid = GSRemote.newSid();
+  // A little longer than the sharer waits, so their 'timeout' normally gets here first.
+  const timer = setTimeout(() => {
+    if (!state.rcCtl || state.rcCtl.sid !== sid) return;
+    rcStopController(true); // withdraws the request, in case it's still waiting there
+    toast(tr('{name} didn’t answer', { name: p.name }));
+  }, RC.REQUEST_TIMEOUT_MS + 5000);
+  state.rcCtl = { peerId: id, sid, phase: 'asking', sender: null, mode: 'pointer', timer, ac: null, over: false };
+  send(p, { type: 'rc-request', sid });
+  rcRenderTile(id);
+}
+
+function rcOnGrant(p, msg) {
+  const c = state.rcCtl;
+  if (!c || c.peerId !== p.id || c.sid !== msg.sid || c.phase !== 'asking' || !tiles.has(p.id)) {
+    // Not something I'm waiting for (withdrawn, or the screen closed meanwhile):
+    // end it at once so they aren't left "controlled" by nobody.
+    send(p, { type: 'rc-end', sid: msg.sid });
+    return;
+  }
+  clearTimeout(c.timer);
+  c.timer = null;
+  c.phase = 'active';
+  const sid = c.sid;
+  c.sender = GSRemote.createSender((e) => send(p, { type: 'rc-in', sid, e }));
+  rcCapture(c);
+  rcRenderTile(p.id);
+  renderPeople();
+  toast(tr('You’re controlling {name}’s PC', { name: p.name }), 'ok');
+}
+
+function rcOnDeny(p, msg) {
+  const c = state.rcCtl;
+  if (!c || c.peerId !== p.id || c.sid !== msg.sid || c.phase !== 'asking') return;
+  rcStopController(false);
+  const name = p.name;
+  // 'unsupported' also means they stopped sharing or left while I was asking.
+  const text = {
+    busy: () => tr('Someone else is controlling {name}’s PC', { name }),
+    timeout: () => tr('{name} didn’t answer', { name }),
+    unsupported: () => tr('{name}’s screen can’t be controlled right now', { name })
+  }[msg.why];
+  toast(text ? text() : tr('{name} said no', { name }));
+}
+
+// rc-end from the sharer: they stopped it (button, kill switch, share ended).
+function rcCtlOnEnd(p, msg) {
+  const c = state.rcCtl;
+  if (!c || c.peerId !== p.id || c.sid !== msg.sid) return;
+  const was = c.phase;
+  rcStopController(false);
+  if (was === 'active') toast(tr('Remote control ended'));
+}
+
+// Ends my request or session, whatever its phase. Safe to call when there is none.
+// tell: send rc-end (not when they ended it, or told me there is nothing to end).
+function rcStopController(tell) {
+  const c = state.rcCtl;
+  if (!c) return;
+  state.rcCtl = null;
+  clearTimeout(c.timer);
+  // Lift what I'm holding before saying goodbye, so nothing stays pressed there.
+  if (c.sender) c.sender.releaseAll();
+  const p = state.peers.get(c.peerId);
+  if (tell && p) send(p, { type: 'rc-end', sid: c.sid });
+  rcRelease(c);
+  rcRenderTile(c.peerId);
+  if (c.phase === 'active') renderPeople();
+}
+
+// A tile was rebuilt (a sound track arrived) while asking or controlling:
+// move the session's listeners onto the new picture.
+function rcTileReady(id) {
+  const c = state.rcCtl;
+  if (c && c.peerId === id && c.phase === 'active') {
+    rcRelease(c);
+    rcCapture(c);
+  }
+  rcRenderTile(id);
+}
+
+// The friend's screen is gone from my stage: nothing left to control.
+function rcTileGone(id) {
+  if (rcCtlOn(id)) rcStopController(true);
+}
+
+// Undoes rcCapture: listeners, pointer lock, keyboard lock.
+function rcRelease(c) {
+  if (c.ac) { c.ac.abort(); c.ac = null; }
+  const t = tiles.get(c.peerId);
+  if (document.pointerLockElement && t && document.pointerLockElement === t.video) document.exitPointerLock();
+  rcKeyboardLock(false);
+  c.mode = 'pointer';
+  c.over = false;
+}
+
+// Full screen keeps the system keys (Alt+Tab, the Windows key) for the remote
+// PC too; holding Esc still leaves full screen (a browser rule).
+function rcKeyboardLock(on) {
+  const kb = navigator.keyboard;
+  if (!kb || typeof kb.lock !== 'function') return;
+  if (on) kb.lock().catch(() => {});
+  else { try { kb.unlock(); } catch { /* ignore */ } }
+}
+
+// Starts sending what I do over the friend's picture. Only while active; every
+// listener goes away with c.ac.
+function rcCapture(c) {
+  const t = tiles.get(c.peerId);
+  if (!t) return;
+  const { tile, video } = t;
+  const ac = new AbortController();
+  c.ac = ac;
+  const opts = { signal: ac.signal, capture: true };
+  const live = () => state.rcCtl === c && c.phase === 'active' && c.ac === ac;
+  const push = (ev) => { if (live()) c.sender.push(ev); };
+  const locked = () => document.pointerLockElement === video;
+  const full = () => document.fullscreenElement === tile;
+  c.over = tile.matches(':hover');
+
+  // Mouse over the picture. The tile's own click / double-click (enlarge, full
+  // screen) mustn't fire while my clicks are meant for their PC.
+  const sendMove = (e) => {
+    if (c.mode === 'game') {
+      if (!locked()) return;
+      // Each coalesced event carries its own movement; the sum is the full step.
+      const list = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      let dx = 0, dy = 0;
+      if (list.length) for (const x of list) { dx += x.movementX; dy += x.movementY; }
+      else { dx = e.movementX; dy = e.movementY; }
+      if (dx || dy) push(['r', dx, dy]);
+      return;
+    }
+    const pt = GSRemote.videoPoint(e.clientX, e.clientY, video.getBoundingClientRect(), video.videoWidth, video.videoHeight);
+    if (pt) push(['m', pt.x, pt.y]); // over the black bars: no move at all
+  };
+  video.addEventListener('pointermove', (e) => {
+    if (!live()) return;
+    sendMove(e);
+    // A second button pressed or released while another is held shows up only
+    // here; send it when it differs from what their PC has.
+    if (e.button >= 0 && e.button <= 4) {
+      const down = e.buttons & RC_BUTTON_BITS[e.button] ? 1 : 0;
+      const held = c.sender.held().some(([k, b]) => k === 'b' && b === e.button) ? 1 : 0;
+      if (down !== held) push(['b', e.button, down]);
+    }
+  }, opts);
+  video.addEventListener('pointerdown', (e) => {
+    if (!live() || e.button < 0 || e.button > 4) return;
+    e.preventDefault(); // no text selection, middle-click scrolling or focus change here
+    e.stopPropagation();
+    // Keep getting this pointer's events if it leaves the picture with a button held.
+    if (!locked()) { try { video.setPointerCapture(e.pointerId); } catch { /* ignore */ } }
+    sendMove(e); // press where the pointer is now
+    push(['b', e.button, 1]);
+  }, opts);
+  video.addEventListener('pointerup', (e) => {
+    if (!live() || e.button < 0 || e.button > 4) return;
+    e.preventDefault();
+    e.stopPropagation();
+    push(['b', e.button, 0]);
+  }, opts);
+  for (const type of ['click', 'dblclick', 'auxclick', 'mousedown', 'mouseup']) {
+    video.addEventListener(type, (e) => { if (live()) { e.preventDefault(); e.stopPropagation(); } }, opts);
+  }
+  video.addEventListener('contextmenu', (e) => { if (live()) e.preventDefault(); }, opts);
+  video.addEventListener('wheel', (e) => {
+    if (!live()) return;
+    e.preventDefault(); // no page scroll or zoom here
+    const dx = GSRemote.wheelNotches(e.deltaX, e.deltaMode);
+    const dy = GSRemote.wheelNotches(e.deltaY, e.deltaMode);
+    if (dx || dy) push(['w', dx, dy]);
+  }, { signal: ac.signal, capture: true, passive: false });
+  tile.addEventListener('pointerenter', () => { c.over = true; }, { signal: ac.signal });
+  tile.addEventListener('pointerleave', () => { c.over = false; }, { signal: ac.signal });
+
+  // Keys: while my pointer is on their screen, or it's full screen, every key
+  // goes to their PC, GameShare's own shortcuts included (that's the point).
+  // Not while I'm typing in one of GameShare's own fields.
+  const typing = (n) => !!n && (n.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName));
+  const onKey = (e) => {
+    if (!live() || !e.code || typing(e.target) || keyCapture) return;
+    const down = e.type === 'keydown';
+    if (down) {
+      if (!c.over && !full() && !locked()) return;
+    } else if (!c.sender.held().some(([k, code]) => k === 'k' && code === e.code)) {
+      return; // only lift what went down there (it may be let go after the pointer left)
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    // Auto-repeat keydowns go too: their PC doesn't repeat injected keys by itself.
+    push(['k', e.code, down ? 1 : 0]);
+  };
+  window.addEventListener('keydown', onKey, opts);
+  window.addEventListener('keyup', onKey, opts);
+  // Switching away (Alt+Tab) or hiding the window: the key-up would never reach me.
+  window.addEventListener('blur', () => { if (live()) c.sender.releaseAll(); }, { signal: ac.signal });
+  document.addEventListener('visibilitychange', () => { if (live() && document.hidden) c.sender.releaseAll(); }, { signal: ac.signal });
+  document.addEventListener('fullscreenchange', () => { if (live()) rcKeyboardLock(full()); }, { signal: ac.signal });
+  // Esc (a browser rule) or losing focus unlocks the pointer: back to Pointer mode.
+  document.addEventListener('pointerlockchange', () => {
+    if (!live()) return;
+    const mode = locked() ? 'game' : 'pointer';
+    if (mode === c.mode) return;
+    c.mode = mode;
+    rcRenderTile(c.peerId);
+  }, { signal: ac.signal });
+  if (full()) rcKeyboardLock(true);
+}
+
+// The Game mouse switch: a locked pointer sending raw movement, for 3D games.
+function rcToggleGame(id) {
+  const c = state.rcCtl;
+  const t = tiles.get(id);
+  if (!c || c.peerId !== id || c.phase !== 'active' || !t) return;
+  if (c.mode === 'game') { if (document.pointerLockElement === t.video) document.exitPointerLock(); return; }
+  // Raw movement (no acceleration) where the system allows it; plain lock otherwise.
+  const ask = (o) => Promise.resolve(t.video.requestPointerLock(o));
+  ask({ unadjustedMovement: true }).catch(() => ask()).catch((e) => {
+    console.warn('pointer lock', e);
+    toast(tr('Couldn’t lock the mouse pointer.'), 'err');
+  });
+}
+
+// The tile's buttons, from the session state.
+function rcRenderTile(id) {
+  const t = tiles.get(id);
+  if (!t || !t.rc) return;
+  const { btn, game } = t.rc;
+  const c = rcCtlOn(id) ? state.rcCtl : null;
+  const p = state.peers.get(id);
+  const name = (p && p.name) || tr('Friend');
+  btn.classList.toggle('hidden', !c && !rcCanAsk(p));
+  btn.dataset.phase = c ? c.phase : '';
+  if (!c) {
+    btn.textContent = tr('Request control');
+    btn.title = tr('Ask {name} to let you use their mouse and keyboard', { name });
+  } else if (c.phase === 'asking') {
+    btn.textContent = tr('Waiting…');
+    btn.title = tr('Waiting for {name} to answer. Click to cancel.', { name });
+  } else {
+    btn.textContent = tr('Stop control');
+    btn.title = tr('Stop controlling {name}’s PC', { name });
+  }
+  const active = !!c && c.phase === 'active';
+  game.classList.toggle('hidden', !active);
+  game.textContent = tr('Game mouse');
+  game.setAttribute('aria-pressed', String(active && c.mode === 'game'));
+  game.title = active && c.mode === 'game'
+    ? tr('Press Esc to get your pointer back')
+    : tr('Lock your pointer and send raw movement, for 3D games. Esc gives it back.');
+  t.tile.classList.toggle('rc-on', active);
+}
+
+// "controlling X's PC" tags for the people list: player key -> text.
+function rcTags() {
+  const out = new Map();
+  const act = state.rc.host.active();
+  if (act) out.set(act.peerId, tr('controlling your PC'));
+  const c = state.rcCtl;
+  const mine = c && c.phase === 'active' ? state.peers.get(c.peerId) : null;
+  if (mine) out.set('me', tr('You’re controlling {name}’s PC', { name: mine.name }));
+  for (const s of state.peers.values()) {
+    if (!s.greeted || !s.rcBy || s.rcBy === rcMyId()) continue; // me: from my own session above
+    if (state.peers.has(s.rcBy)) out.set(s.rcBy, tr('controlling {name}’s PC', { name: s.name }));
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------ picker */
@@ -2825,6 +3153,15 @@ function addTile(id, stream, isMe) {
   stats.setAttribute('aria-pressed', String(!!prefs.stats));
   stats.addEventListener('click', () => setStats(!prefs.stats));
   tools.appendChild(stats);
+  // Remote control of a friend's PC: Request / Waiting… / Stop control, and
+  // Game mouse while controlling (see "remote control (controller)").
+  let rc = null;
+  if (!isMe) {
+    rc = { btn: el('button', 'tile-btn rc-btn hidden'), game: el('button', 'tile-btn rc-game hidden') };
+    rc.btn.addEventListener('click', () => { rc.btn.blur(); rcTileClick(id); });
+    rc.game.addEventListener('click', () => { rc.game.blur(); rcToggleGame(id); });
+    tools.append(rc.game, rc.btn);
+  }
   // Cinema mode, on friends' screens: this screen fills the window, the rest hides.
   let cine = null;
   if (!isMe) {
@@ -2880,13 +3217,14 @@ function addTile(id, stream, isMe) {
     close.title = isMe ? tr('Hide my preview (keeps sharing)') : tr('Close this screen');
     close.setAttribute('aria-label', close.title);
     if (stallText) stallText.textContent = tr('Reconnecting…');
+    if (rc) rcRenderTile(id);
   };
   relabel();
   tile.addEventListener('click', () => { if (!document.fullscreenElement && !state.cinema) toggleFocus(id); });
   tile.addEventListener('dblclick', () => toggleFullscreen(tile));
   // In full screen, controls and cursor hide after a moment without movement.
   // call: the screen call this picture comes from (a newer one = this one is stale).
-  const entry = { tile, video, isMe, placed: !!prevStyle, idle: null, call: peer ? peer.screenIn : null, stalled: false, relabel };
+  const entry = { tile, video, isMe, placed: !!prevStyle, idle: null, call: peer ? peer.screenIn : null, stalled: false, relabel, rc };
   tile.addEventListener('mousemove', () => wake(entry));
 
   if (prevStyle) tile.setAttribute('style', prevStyle);
@@ -2896,6 +3234,7 @@ function addTile(id, stream, isMe) {
   const mine = tiles.get('me');
   if (!isMe && mine) stage.insertBefore(tile, mine.tile); else stage.appendChild(tile);
   tiles.set(id, entry);
+  if (!isMe) rcTileReady(id);
   if (!isMe && peer) { applyAudio(peer); sinkOne(video); }
   // Show the controls for a few seconds so people notice them, then only on hover.
   tile.classList.add('reveal');
@@ -3022,6 +3361,7 @@ function soundLabel(info, hasAudio) {
 }
 
 function removeTile(id, { keepLayout = false } = {}) {
+  if (!keepLayout) rcTileGone(id); // (keepLayout: addTile rebuilding it, or leave(), which ends it itself)
   const t = tiles.get(id);
   if (t) {
     clearTimeout(t.idle);
@@ -3273,6 +3613,7 @@ function updateRow(r, d) {
   const sub = [];
   if (d.lost) sub.push(el('span', 'lost-tag', tr('Reconnecting…')));
   if (d.sharing) sub.push(el('span', 'live-tag', tr('Live')));
+  if (d.rc) { const t = el('span', 'rc-tag', d.rc); t.title = d.rc; sub.push(t); }
   if (d.deafened) sub.push(el('span', null, d.me ? tr('Voices muted') : tr('Can’t hear voices')));
   if (d.localMuted) sub.push(el('span', null, tr('Muted for you')));
   if (d.outdated) {
@@ -3368,16 +3709,17 @@ function renderPeople() {
   if (sig !== rosterSig) { rosterSig = sig; remember(); }
   const ul = $('#peopleList');
   const holderId = state.doormanOwner || roomId();
+  const rcTag = rcTags();
   const list = [{
     key: 'me', me: true, name: state.name, color: colorOf('me'), muted: state.muted || !state.micReal, sharing: !!state.screen,
-    host: amHolder(), closed: state.previewHidden, deafened: state.deafened
+    host: amHolder(), closed: state.previewHidden, deafened: state.deafened, rc: rcTag.get('me') || null
   }];
   for (const p of state.peers.values()) {
     if (!p.greeted) continue;
     list.push({
       key: p.id, name: p.name, color: colorOf(p.id), muted: p.muted, sharing: p.sharing, host: p.id === holderId,
       closed: !!p.hidden, localMuted: !!p.localMuted, deafened: !!p.deafened, lost: !!p.lost,
-      outdated: !!state.version && (!p.version || versionLess(p.version, state.version)),
+      outdated: !!state.version && (!p.version || versionLess(p.version, state.version)), rc: rcTag.get(p.id) || null,
       net: p.net ? { rtt: p.net.rtt, loss: p.net.loss == null ? null : Math.round(p.net.loss * 10) / 10, relay: p.net.relay } : null
     });
     const t = tiles.get(p.id);
@@ -4532,6 +4874,7 @@ function leave(silent = false) {
   if (prefs.inRoom) { prefs.inRoom = false; savePrefs(); }
   window.gameshare.inRoom(false);
   rcStopHost('leave');
+  rcStopController(true);
   if (state.screen) stopShare();
   sbStop();
   closeSounds();

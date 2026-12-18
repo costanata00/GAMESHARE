@@ -652,6 +652,22 @@ input[type="range"]:hover::-webkit-slider-thumb, input[type="range"]:active::-we
 .rc-kill { flex-shrink: 0; margin-right: 4px; color: var(--muted); }
 body:has(#rcAsk:not(.hidden)) .toasts, body:has(#rcBanner:not(.hidden)) .toasts { top: 72px; }
 
+/* Remote control from my side, on a friend's screen. While controlling, the
+   picture is theirs: no close button over their window's corner, and the bar
+   lets clicks through to the picture except on its buttons, which stay dim
+   until pointed at. */
+.tile-btn.rc-btn[data-phase="asking"] { font-style: italic; }
+.tile-btn.rc-btn[data-phase="active"] { background: var(--pc); color: var(--ink-on-color); }
+.tile-btn.rc-game[aria-pressed="true"] { background: var(--pc); color: var(--ink-on-color); }
+.tile.rc-on { cursor: default; box-shadow: 0 0 0 2px var(--pc); }
+.tile.rc-on:fullscreen { box-shadow: none; }
+.tile.rc-on .tile-close { display: none; }
+.tile.rc-on .tile-bar { pointer-events: none; background: none; }
+.tile.rc-on .tile-tools { pointer-events: auto; opacity: .45; transition: opacity .15s; }
+.tile.rc-on .tile-tools:hover, .tile.rc-on.reveal .tile-tools { opacity: 1; }
+.tile.rc-on .tile-left { visibility: hidden; }
+.rc-tag { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--pc); font-weight: 600; }
+
 /* ---------- picker ---------- */
 .modal { position: fixed; inset: 0; background: rgba(6,7,9,.8); display: grid; place-items: center; z-index: 50; animation: fade .12s ease-out; }
 @keyframes fade { from { opacity: 0; } }

@@ -161,3 +161,15 @@ test('targetFromSource: one monitor without display_id, unknown display, odd inp
   assert.strictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '7' },
     [{ id: 7, bounds: { x: 0, y: 0, width: 0, height: 720 } }], (r) => r), null);
 });
+test('wheelNotches: per delta mode, rounded away from zero, zero and junk give 0', () => {
+  assert.strictEqual(R.wheelNotches(100, 0), 1);
+  assert.strictEqual(R.wheelNotches(-250, 0), -3);
+  assert.strictEqual(R.wheelNotches(4, 0), 1); // a small touchpad step still counts
+  assert.strictEqual(R.wheelNotches(-3, 1), -1);
+  assert.strictEqual(R.wheelNotches(7, 1), 3);
+  assert.strictEqual(R.wheelNotches(2, 2), 2);
+  assert.strictEqual(R.wheelNotches(0, 0), 0);
+  assert.strictEqual(R.wheelNotches(-0, 1), 0);
+  assert.strictEqual(R.wheelNotches(NaN, 0), 0);
+  assert.strictEqual(R.wheelNotches(undefined, 0), 0);
+});
