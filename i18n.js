@@ -451,7 +451,33 @@ const PT = {
     'Enquanto você está em uma sala, fechar a janela esconde o GameShare ao lado do relógio em vez de sair. Para encerrar, use o ícone dele ali.',
   'Open GameShare': 'Abrir o GameShare',
   'Leave and quit': 'Sair da sala e fechar',
-  'GameShare is still running. You’re still in the room.': 'O GameShare continua aberto. Você ainda está na sala.'
+  'GameShare is still running. You’re still in the room.': 'O GameShare continua aberto. Você ainda está na sala.',
+
+  // ---- remote control
+  'Request control': 'Pedir controle',
+  'Stop control': 'Parar controle',
+  'Waiting…': 'Aguardando…',
+  'Ask {name} to let you use their mouse and keyboard': 'Peça para {name} deixar você usar o mouse e o teclado',
+  'Waiting for {name} to answer. Click to cancel.': 'Aguardando {name} responder. Clique para cancelar.',
+  'Stop controlling {name}’s PC': 'Parar de controlar o PC de {name}',
+  'Game mouse': 'Mouse de jogo',
+  'Press Esc to get your pointer back': 'Aperte Esc para pegar o ponteiro de volta',
+  'Lock your pointer and send raw movement, for 3D games. Esc gives it back.':
+    'Trava o ponteiro e envia o movimento bruto, para jogos 3D. O Esc devolve.',
+  '{name} wants to control your PC': '{name} quer controlar seu PC',
+  'Allow': 'Permitir',
+  'Deny': 'Recusar',
+  '{name} is controlling your PC': '{name} está controlando seu PC',
+  'controlling your PC': 'controlando seu PC',
+  'controlling {name}’s PC': 'controlando o PC de {name}',
+  'You’re controlling {name}’s PC': 'Você está controlando o PC de {name}',
+  'Remote control ended': 'Controle remoto encerrado',
+  'Couldn’t start remote control on this PC.': 'Não deu para iniciar o controle remoto neste PC.',
+  'Couldn’t lock the mouse pointer.': 'Não deu para travar o ponteiro do mouse.',
+  '{name} didn’t answer': '{name} não respondeu',
+  '{name} said no': '{name} recusou',
+  'Someone else is controlling {name}’s PC': 'Outra pessoa está controlando o PC de {name}',
+  '{name}’s screen can’t be controlled right now': 'A tela de {name} não pode ser controlada agora'
 };
 
 const LANGS = { pt: PT };

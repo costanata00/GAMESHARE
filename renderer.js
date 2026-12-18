@@ -2514,6 +2514,7 @@ async function rcAnswer(allow) {
     return;
   }
   rcLive = r;
+  log(`remote control: ${rcName(r.peerId)} started controlling my PC`);
   const p = state.peers.get(r.peerId);
   if (p) send(p, { type: 'rc-grant', sid: r.sid });
   rcRender();
@@ -2546,6 +2547,7 @@ function rcStopHost(reason) {
   const s = state.rc.host.end();
   if (!s) return;
   const wasLive = !!rcLive; // (or it ended while the helper was still starting)
+  if (wasLive) log(`remote control: ${rcName(s.peerId)} stopped controlling my PC (${reason})`);
   rcLive = null;
   // Let go of anything the friend was holding before the helper goes
   // (stopping it releases too; both make sure nothing stays pressed).
@@ -2656,6 +2658,7 @@ function rcOnGrant(p, msg) {
   clearTimeout(c.timer);
   c.timer = null;
   c.phase = 'active';
+  log(`remote control: I started controlling ${p.name}'s PC`);
   const sid = c.sid;
   c.sender = GSRemote.createSender((e) => send(p, { type: 'rc-in', sid, e }));
   c.wheel = GSRemote.createWheel(); // per session, so no leftover scroll carries into the next
@@ -2668,7 +2671,7 @@ function rcOnGrant(p, msg) {
 function rcOnDeny(p, msg) {
   const c = state.rcCtl;
   if (!c || c.peerId !== p.id || c.sid !== msg.sid || c.phase !== 'asking') return;
-  rcStopController(false);
+  rcStopController(false, `${p.name} said ${msg.why || 'no'}`);
   const name = p.name;
   // 'unsupported' also means they stopped sharing or left while I was asking.
   const text = {
@@ -2684,16 +2687,18 @@ function rcCtlOnEnd(p, msg) {
   const c = state.rcCtl;
   if (!c || c.peerId !== p.id || c.sid !== msg.sid) return;
   const was = c.phase;
-  rcStopController(false);
+  rcStopController(false, 'they stopped it');
   if (was === 'active') toast(tr('Remote control ended'));
 }
 
 // Ends my request or session, whatever its phase. Safe to call when there is none.
 // tell: send rc-end (not when they ended it, or told me there is nothing to end).
-function rcStopController(tell) {
+// why: only for the report's recent events.
+function rcStopController(tell, why) {
   const c = state.rcCtl;
   if (!c) return;
   state.rcCtl = null;
+  if (c.phase === 'active') log(`remote control: I stopped controlling ${rcName(c.peerId)}'s PC (${why || 'by me'})`);
   clearTimeout(c.timer);
   // Lift what I'm holding before saying goodbye, so nothing stays pressed there.
   if (c.sender) c.sender.releaseAll();
@@ -4136,6 +4141,10 @@ async function diagnostics() {
     L.push(`Me (${state.name}): ${state.muted ? 'muted' : 'mic on'}${state.micReal ? '' : ' (no microphone found)'} · ${state.deafened ? 'voices muted' : 'hearing voices'} · ${state.screen ? 'sharing' : 'not sharing'}`);
   }
   L.push(`Settings: quality ${state.quality} · bitrate ${prefs.bitrate === 'auto' ? 'auto' : prefs.bitrate + ' kbps'} (${Math.round(shareBitrate() / 1000)} kbps per friend) · sharing mode ${state.screen ? state.mode : prefs.shareMode + ' (not sharing)'} · headphones mode ${state.headphones ? 'on' : 'off'} · noise removal ${prefs.noiseRemoval === false ? 'off' : mic.failed ? 'failed, using the standard filter' : 'on'} · overlay ${prefs.overlay ? 'on' : 'off'} · in-game shortcuts ${prefs.globalKeys === false ? 'off' : 'on'}`);
+  {
+    const by = state.rc.host.active(), mine = state.rcCtl && state.rcCtl.phase === 'active' ? state.rcCtl : null;
+    L.push(`Remote control: supported ${state.rc.supported ? 'yes' : 'no'} · controlled by ${by ? rcName(by.peerId) : 'nobody'} · controlling ${mine ? rcName(mine.peerId) : 'nobody'}`);
+  }
   L.push(`Devices: microphone "${sel('#micSelect')}" · output "${sel('#outSelect')}"`);
   if (state.screen) {
     const st = appAudio.stat;
