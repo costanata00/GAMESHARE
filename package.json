@@ -15,7 +15,8 @@
     "build:keys": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareKeys.exe native/keys.cpp",
     "build:audio": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareAudio.exe native/app-audio.cpp -lole32",
     "update:keygen": "node scripts/update-keygen.js",
-    "update:pack": "node scripts/update-pack.js"
+    "update:pack": "node scripts/update-pack.js",
+    "test": "node --test"
   },
   "dependencies": {
     "peerjs": "^1.5.5"
@@ -36,6 +37,7 @@
       "index.html",
       "i18n.js",
       "renderer.js",
+      "remote-control.js",
       "styles.css",
       "node_modules/peerjs/dist/peerjs.min.js",
       "app-audio-worklet.js",
