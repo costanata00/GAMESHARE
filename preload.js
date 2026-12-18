@@ -48,7 +48,14 @@ contextBridge.exposeInMainWorld('gameshare', {
   onAppAudio: (cb) => listen('app-audio-data', cb),
   // ...or, better, over a direct line the page passes on to its audio thread
   // (arrives as a window 'message' event carrying the port, see below)
-  onAppAudioEnded: (cb) => listen('app-audio-ended', cb)
+  onAppAudioEnded: (cb) => listen('app-audio-ended', cb),
+  // Remote control (Windows sharers): a friend drives this PC after you allow it
+  rcSupported: () => ipcRenderer.invoke('rc-supported'),
+  rcStart: (sourceId) => ipcRenderer.invoke('rc-start', sourceId),
+  rcInput: (lines) => ipcRenderer.send('rc-input', lines),
+  rcStop: () => ipcRenderer.invoke('rc-stop'),
+  onRcKill: (cb) => listen('rc-kill', cb),
+  onRcGone: (cb) => listen('rc-gone', cb)
 });
 
 // The direct line for the shared app's sound: ports can't go through the

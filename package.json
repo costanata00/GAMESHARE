@@ -14,6 +14,7 @@
     "dist:linux": "electron-builder --linux",
     "build:keys": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareKeys.exe native/keys.cpp",
     "build:audio": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareAudio.exe native/app-audio.cpp -lole32",
+    "build:input": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareInput.exe native/input.cpp -ldwmapi",
     "update:keygen": "node scripts/update-keygen.js",
     "update:pack": "node scripts/update-pack.js",
     "test": "node --test"
@@ -43,6 +44,7 @@
       "app-audio-worklet.js",
       "bin/win32-x64/GameShareAudio.exe",
       "bin/win32-x64/GameShareKeys.exe",
+      "bin/win32-x64/GameShareInput.exe",
       "build/icon.png",
       "fonts/archivo.woff2",
       "fonts/OFL.txt",

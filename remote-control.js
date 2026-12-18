@@ -256,5 +256,26 @@
     };
   }
 
-  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender };
+  // Which part of the desktop the helper maps 'm' moves onto, as its command-line
+  // arguments. A shared screen becomes that monitor's rectangle in physical pixels
+  // (the helper is DPI aware, Electron's bounds are not, hence toPhysical); a
+  // shared window becomes its handle, so the helper can follow it as it moves.
+  function targetFromSource(source, displays, toPhysical) {
+    if (!source || typeof source.id !== 'string') return null;
+    const m = /^window:(\d{1,20}):/.exec(source.id);
+    if (m) return Number(m[1]) > 0 ? ['window', m[1]] : null;
+    if (!/^screen:/.test(source.id) || !Array.isArray(displays)) return null;
+    const did = source.display_id == null ? '' : String(source.display_id);
+    // Some systems leave display_id empty; with a single monitor there is no doubt which one it is.
+    const d = did ? displays.find(x => x && String(x.id) === did)
+      : (displays.length === 1 ? displays[0] : null);
+    if (!d || !d.bounds || typeof toPhysical !== 'function') return null;
+    const r = toPhysical(d.bounds);
+    if (!r) return null;
+    const box = [r.x, r.y, r.width, r.height].map(Math.round);
+    if (!box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) return null;
+    return ['screen'].concat(box.map(String));
+  }
+
+  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender, targetFromSource };
 });

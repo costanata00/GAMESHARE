@@ -129,6 +129,7 @@ function createWindow() {
     syncOverlay();
     stopAppAudio();
     stopPtt();
+    stopRc();
     for (const accel of registered) { try { globalShortcut.unregister(accel); } catch { /* ignore */ } }
     registered = [];
     const now = Date.now();
@@ -486,6 +487,127 @@ ipcMain.handle('ptt-start', (event, combo) => {
 });
 ipcMain.handle('ptt-stop', () => { stopPtt(); return true; });
 app.on('before-quit', stopPtt);
+
+/* ---------------------------------------------------------- remote control
+ * A friend drives this PC, after the user clicked Allow (renderer.js decides
+ * who and when). GameShareInput.exe (native/input.cpp, Windows x64) injects
+ * the mouse and keyboard; the page sends it lines that remote-control.js
+ * already validated, and we check each one again before it reaches the helper.
+ * Closing its stdin makes it release every key and button it still holds. */
+const GSRemote = require('./remote-control.js');
+let rcProc = null;
+let rcEnd = null;     // undoes what rc-start hooked up (kill switch, page listeners)
+let rcSender = null;  // the page that started the session; only it may send input
+
+function rcExe() {
+  // The helper always comes from the installed copy (in-app updates carry only code).
+  const base = (global.gsBoot && global.gsBoot.bundledDir) || __dirname;
+  return path.join(base, 'bin', 'win32-x64', 'GameShareInput.exe')
+    .replace('app.asar' + path.sep, 'app.asar.unpacked' + path.sep);
+}
+
+function rcSupported() {
+  return process.platform === 'win32' && process.arch === 'x64' && fs.existsSync(rcExe());
+}
+
+function stopRc() {
+  if (rcEnd) { const end = rcEnd; rcEnd = null; end(); }
+  rcSender = null;
+  if (!rcProc) return;
+  const p = rcProc;
+  rcProc = null;
+  // 'u' first, then EOF: either alone releases everything, both make sure of it.
+  try { p.stdin.write('u\n'); } catch { /* ignore */ }
+  try { p.stdin.end(); } catch { /* ignore */ }
+  setTimeout(() => { try { p.kill(); } catch { /* ignore */ } }, 500);
+}
+
+ipcMain.handle('rc-supported', () => rcSupported());
+
+ipcMain.handle('rc-start', (event, sourceId) => {
+  stopRc();
+  if (!rcSupported() || typeof sourceId !== 'string') return false;
+  const src = cachedSources.get(sourceId);
+  if (!src) return false;
+  const args = GSRemote.targetFromSource(src, screen.getAllDisplays(), (r) => screen.dipToScreenRect(null, r));
+  if (!args) return false;
+  const sender = event.sender;
+  let proc;
+  try {
+    proc = spawn(rcExe(), args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+  } catch { return false; }
+  rcProc = proc;
+  rcSender = sender;
+  // A write racing the helper's exit must not become an uncaught EPIPE in main.
+  proc.stdin.on('error', () => {});
+
+  // Page reloaded, crashed or closed mid-session: nobody is left to stop it, so we do.
+  const pageGone = () => { if (rcProc === proc) stopRc(); };
+  sender.on('destroyed', pageGone);
+  sender.on('did-navigate', pageGone);
+  let killOn = false;
+  rcEnd = () => {
+    if (killOn) { try { globalShortcut.unregister(GSRemote.RC.KILL_ACCEL); } catch { /* ignore */ } }
+    killOn = false;
+    if (!sender.isDestroyed()) {
+      sender.removeListener('destroyed', pageGone);
+      sender.removeListener('did-navigate', pageGone);
+    }
+  };
+
+  return new Promise((resolve) => {
+    let ready = false;
+    let settled = false;
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (!ok && rcProc === proc) stopRc();
+      resolve(ok);
+    };
+    let errText = '';
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (t) => {
+      if (ready || errText.length > 4096) return;
+      errText += t;
+      if (/^READY/m.test(errText) && rcProc === proc) {
+        ready = true;
+        // The kill switch works whatever has focus, only while a session runs. We stop
+        // the helper here too, so it works even if the page is stuck.
+        try {
+          killOn = globalShortcut.register(GSRemote.RC.KILL_ACCEL, () => {
+            if (rcProc !== proc) return;
+            stopRc();
+            if (!sender.isDestroyed()) sender.send('rc-kill');
+          });
+        } catch { killOn = false; }
+        if (!killOn) console.warn('remote control: kill switch', GSRemote.RC.KILL_ACCEL, 'is taken by another app');
+        settle(true);
+      } else if (/^ERROR/m.test(errText)) {
+        settle(false);
+      }
+    });
+    proc.on('error', () => settle(false));
+    proc.on('exit', () => {
+      if (rcProc === proc) {
+        // Ended on its own (the shared window closed, or it crashed).
+        stopRc();
+        if (ready && !sender.isDestroyed()) sender.send('rc-gone');
+      }
+      settle(false);
+    });
+    setTimeout(() => settle(false), 5000);
+  });
+});
+
+ipcMain.on('rc-input', (event, lines) => {
+  if (!rcProc || event.sender !== rcSender || !Array.isArray(lines)) return;
+  const ok = lines.slice(0, GSRemote.RC.MAX_EVENTS).filter(GSRemote.isHelperLine);
+  if (!ok.length) return;
+  try { rcProc.stdin.write(ok.join('\n') + '\n'); } catch { /* helper exiting: 'exit' tells the page */ }
+});
+
+ipcMain.handle('rc-stop', () => { stopRc(); return true; });
+app.on('before-quit', stopRc);
 app.on('will-quit', () => { if (tray && !tray.isDestroyed()) tray.destroy(); });
 
 /* ---------------------------------------------------------------- app audio

@@ -135,3 +135,29 @@ test('sender: releaseAll lifts every held key and button, once', () => {
   s.releaseAll();
   assert.strictEqual(sent.length, 1);
 });
+
+const scale15 = (r) => ({ x: r.x * 1.5, y: r.y * 1.5, width: r.width * 1.5, height: r.height * 1.5 });
+test('targetFromSource: screen share uses that display in physical pixels', () => {
+  const displays = [{ id: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 } },
+                    { id: 2, bounds: { x: -1920, y: 0, width: 1920, height: 1080 } }];
+  assert.deepStrictEqual(R.targetFromSource({ id: 'screen:1:0', display_id: '1' }, displays, scale15),
+    ['screen', '0', '0', '1920', '1080']);
+  assert.deepStrictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '2' }, displays, (r) => r),
+    ['screen', '-1920', '0', '1920', '1080']);
+});
+test('targetFromSource: window share passes the handle; unknown is null', () => {
+  assert.deepStrictEqual(R.targetFromSource({ id: 'window:132456:0' }, [], (r) => r), ['window', '132456']);
+  assert.strictEqual(R.targetFromSource({ id: 'screen:5:0', display_id: '' }, [{ id: 1 }, { id: 2 }], (r) => r), null);
+  assert.strictEqual(R.targetFromSource({ id: 'window:abc:0' }, [], (r) => r), null);
+});
+test('targetFromSource: one monitor without display_id, unknown display, odd input', () => {
+  const one = [{ id: 7, bounds: { x: 0, y: 0, width: 1280, height: 720 } }];
+  assert.deepStrictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '' }, one, scale15),
+    ['screen', '0', '0', '1920', '1080']);
+  assert.strictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '9' }, one, (r) => r), null);
+  assert.strictEqual(R.targetFromSource({ id: 'window:0:0' }, [], (r) => r), null);
+  assert.strictEqual(R.targetFromSource({ id: 'tab:1:0' }, one, (r) => r), null);
+  assert.strictEqual(R.targetFromSource(null, one, (r) => r), null);
+  assert.strictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '7' },
+    [{ id: 7, bounds: { x: 0, y: 0, width: 0, height: 720 } }], (r) => r), null);
+});
