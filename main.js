@@ -534,7 +534,7 @@ ipcMain.handle('rc-start', (event, sourceId) => {
   const sender = event.sender;
   let proc;
   try {
-    proc = spawn(rcExe(), args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+    proc = spawn(rcExe(), args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   } catch { return false; }
   rcProc = proc;
   rcSender = sender;
@@ -572,7 +572,9 @@ ipcMain.handle('rc-start', (event, sourceId) => {
       if (/^READY/m.test(errText) && rcProc === proc) {
         ready = true;
         // The kill switch works whatever has focus, only while a session runs. We stop
-        // the helper here too, so it works even if the page is stuck.
+        // the helper here too, so it works even if the page is stuck. The helper
+        // watches the physical keys itself as well; this hot key is the fallback
+        // for when it couldn't.
         try {
           killOn = globalShortcut.register(GSRemote.RC.KILL_ACCEL, () => {
             if (rcProc !== proc) return;
@@ -586,13 +588,30 @@ ipcMain.handle('rc-start', (event, sourceId) => {
         settle(false);
       }
     });
-    proc.on('error', () => settle(false));
-    proc.on('exit', () => {
-      if (rcProc === proc) {
-        // Ended on its own (the shared window closed, or it crashed).
-        stopRc();
-        if (ready && !sender.isDestroyed()) sender.send('rc-gone');
+    // The helper ended the session itself: the sharer's own Ctrl+Shift+F12, which
+    // it watches too (a friend's injected keys can't get in the way there, as they
+    // can with the hot key), or the shared window closed.
+    const ended = (kill) => {
+      if (rcProc !== proc) return;
+      stopRc();
+      if (ready && !sender.isDestroyed()) sender.send(kill ? 'rc-kill' : 'rc-gone');
+    };
+    let outText = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (t) => {
+      outText = (outText + t).slice(-256); // it only ever writes one short line
+      const lines = outText.split('\n');
+      outText = lines.pop();
+      for (const line of lines) {
+        const l = line.trim();
+        if (l === 'KILL') ended(true);
+        else if (l === 'GONE') ended(false);
       }
+    });
+    proc.on('error', () => settle(false));
+    proc.on('exit', (code) => {
+      // Its last line can come after 'exit'; the exit code says the same (4: kill switch).
+      ended(code === 4); // anything else: the window closed, or it crashed
       settle(false);
     });
     setTimeout(() => settle(false), 5000);

@@ -16,9 +16,10 @@
 //   u                  release every key and button we pressed
 //
 // Writes "READY" to stderr once started. If the shared window closes, releases
-// everything, writes "GONE\n" to stdout and exits 3. When stdin closes (GameShare
-// stopped the session, or died) it releases everything and exits, so a key can
-// never stay held down after a session.
+// everything, writes "GONE\n" to stdout and exits 3. If the sharer physically
+// presses Ctrl+Shift+F12, releases everything, writes "KILL\n" to stdout and
+// exits 4. When stdin closes (GameShare stopped the session, or died) it releases
+// everything and exits, so a key can never stay held down after a session.
 //
 // A shared window is brought to the front at start (right after Allow, GameShare
 // itself covers it) and again before each button press if something else is in
@@ -41,6 +42,8 @@ static RECT g_screen = {0, 0, 0, 0};
 static CRITICAL_SECTION g_lock;
 static bool g_button[5] = {false, false, false, false, false};
 static bool g_key[512] = {false}; // index = scan + 256 * ext
+// Set (without the lock) once the sharer pressed the kill switch: inject nothing more.
+static volatile LONG g_kill = 0;
 
 static void inject(INPUT *in, UINT n) { SendInput(n, in, sizeof(INPUT)); }
 
@@ -170,6 +173,7 @@ static bool within(long v, long lo, long hi) { return v >= lo && v <= hi; }
 // One line, already without its newline. The same ranges as isHelperLine in
 // remote-control.js: GameShare checks too, this is the last line of defence.
 static void handle(const char *line) {
+  if (g_kill) return; // the kill switch is releasing everything and exiting
   if (line[0] == 'u' && line[1] == 0) { releaseAll(); return; }
   if (!line[0]) return;
   long a[3];
@@ -234,6 +238,73 @@ static DWORD WINAPI watchWindow(LPVOID) {
   }
 }
 
+// The kill switch, Ctrl+Shift+F12 on the sharer's own keyboard. GameShare also
+// registers it as a hot key, but a hot key needs the modifiers in exactly that
+// state, and the friend can change that state with injected keys (holding Alt or
+// the Windows key, or spamming Ctrl and Shift key-ups). So we watch the keyboard
+// ourselves and count only keys that weren't injected. The hook never swallows a
+// key: it only looks.
+static bool g_ctrl[2] = {false, false}, g_shift[2] = {false, false}, g_f12 = false;
+static HHOOK g_hook = nullptr;
+static HANDLE g_hookReady = nullptr;
+
+static LRESULT CALLBACK keyHook(int code, WPARAM wp, LPARAM lp) {
+  if (code == HC_ACTION) {
+    const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
+    if (!(k->flags & LLKHF_INJECTED)) {
+      bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+      switch (k->vkCode) {
+        case VK_LCONTROL: case VK_CONTROL: g_ctrl[0] = down; break;
+        case VK_RCONTROL: g_ctrl[1] = down; break;
+        case VK_LSHIFT: case VK_SHIFT: g_shift[0] = down; break;
+        case VK_RSHIFT: g_shift[1] = down; break;
+        case VK_F12: g_f12 = down; break;
+      }
+      // Only flag it here: a hook that takes long is dropped by Windows without a word.
+      if (down && (g_ctrl[0] || g_ctrl[1]) && (g_shift[0] || g_shift[1]) && g_f12 &&
+          !InterlockedExchange(&g_kill, 1))
+        PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0);
+    }
+  }
+  return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static void killed() {
+  // While the main thread injects (holding the lock), Windows waits for this
+  // thread to run the hook, so wait for the lock without ever blocking here.
+  MSG m;
+  while (!TryEnterCriticalSection(&g_lock)) {
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {}
+    Sleep(1);
+  }
+  // Leaving now anyway; unhooking first means our own releases can't wait on us.
+  UnhookWindowsHookEx(g_hook);
+  releaseAll();
+  DWORD written;
+  WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "KILL\n", 5, &written, nullptr);
+  ExitProcess(4);
+}
+
+// A low-level hook runs on the thread that set it, and only while that thread
+// waits for messages: so it gets a thread of its own, never blocked by stdin.
+static DWORD WINAPI killSwitch(LPVOID) {
+  MSG m;
+  PeekMessageW(&m, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // this thread's message queue
+  // Keys already held when we start: nothing is injected yet, so they are physical.
+  g_ctrl[0] = GetAsyncKeyState(VK_LCONTROL) < 0;
+  g_ctrl[1] = GetAsyncKeyState(VK_RCONTROL) < 0;
+  g_shift[0] = GetAsyncKeyState(VK_LSHIFT) < 0;
+  g_shift[1] = GetAsyncKeyState(VK_RSHIFT) < 0;
+  g_f12 = GetAsyncKeyState(VK_F12) < 0;
+  g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHook, GetModuleHandleW(nullptr), 0);
+  SetEvent(g_hookReady);
+  if (!g_hook) return 0; // GameShare's hot key is still there
+  while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+    if (m.message == WM_APP && !m.hwnd) killed();
+  }
+  return 0;
+}
+
 // Per-monitor DPI aware, so the rectangles and the virtual desktop are physical
 // pixels on every monitor, whatever its scaling. Looked up at run time: the call
 // only exists from Windows 10 1703 (linking it directly would stop the helper
@@ -276,6 +347,10 @@ int wmain(int argc, wchar_t **argv) {
     return 2;
   }
   InitializeCriticalSection(&g_lock);
+  // The kill switch is live before GameShare hears READY (and shows the banner).
+  g_hookReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (g_hookReady && CreateThread(nullptr, 0, killSwitch, nullptr, 0, nullptr))
+    WaitForSingleObject(g_hookReady, 2000);
   if (g_window) {
     bringToFront(); // allowed now: the app in front (GameShare) started us
     CreateThread(nullptr, 0, watchWindow, nullptr, 0, nullptr);
