@@ -1,4 +1,5 @@
-// In-game overlay: who's talking right now, and a reminder when you're muted.
+// In-game overlay: who's talking right now, a reminder when you're muted, and
+// who is controlling this PC (remote control).
 'use strict';
 const list = document.getElementById('list');
 const pills = new Map();
@@ -17,6 +18,20 @@ window.overlay.onState((s) => {
   document.body.className = s.corner || 'top left';
   const labels = s.labels || {}; // in the app's language
   const want = [];
+  // Someone is controlling this PC: first, in their colour, always.
+  if (s.rcBy) {
+    const p = pill('!rc', () => {
+      const d = document.createElement('div'); d.className = 'pill';
+      d.style.boxShadow = '0 0 0 2px var(--pc), 0 4px 14px rgba(0,0,0,.35)';
+      const av = document.createElement('span'); av.className = 'av';
+      const nm = document.createElement('span'); nm.className = 'nm';
+      d.append(av, nm); return d;
+    });
+    p.style.setProperty('--pc', s.rcBy.color);
+    p.querySelector('.av').textContent = initials(s.rcBy.name);
+    p.querySelector('.nm').textContent = s.rcBy.text || s.rcBy.name;
+    want.push(p);
+  }
   if (s.me && s.me.muted) {
     want.push(pill('!muted', () => {
       const d = document.createElement('div'); d.className = 'pill warn';

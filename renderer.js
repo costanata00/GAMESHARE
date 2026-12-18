@@ -165,7 +165,9 @@ const state = {
   boot: Math.random().toString(36).slice(2, 10), // new on every start: friends can tell I restarted
   resume: null,         // after a crash: who I was in the room, to slip back in as the same player
   quietUntil: 0,        // no "joined" toasts until then (friends reconnecting after my restart)
-  cinema: null          // cinema mode: the id of the friend's screen that fills the window
+  cinema: null,         // cinema mode: the id of the friend's screen that fills the window
+  shareSource: null,    // capture id of what I'm sharing (remote control aims its input at it)
+  rc: { supported: false, host: GSRemote.createHost() } // a friend controlling my PC (see "remote control (sharer)")
 };
 
 const roomId = () => (state.code ? ROOM_PREFIX + state.code : '');
@@ -431,15 +433,21 @@ function isSpeaking(key) {
 }
 
 // In-game overlay: who's talking (that you can hear) and whether you're muted.
+// While a friend controls my PC it also says so, even with the overlay turned
+// off in Settings: being controlled must never go unnoticed.
 let overlaySig = '';
 function pushOverlay() {
-  const on = prefs.overlay === true && document.body.dataset.view === 'room';
+  const room = document.body.dataset.view === 'room';
+  const full = prefs.overlay === true && room;
+  const rcBy = room ? rcOverlayLine() : null;
+  const on = full || !!rcBy;
   const st = on ? {
-    me: { muted: state.muted, deafened: state.deafened },
+    me: full ? { muted: state.muted, deafened: state.deafened } : {},
     labels: { muted: tr('You’re muted'), deafened: tr('Voices muted') },
-    talking: state.deafened ? [] : [...state.peers.values()]
+    talking: !full || state.deafened ? [] : [...state.peers.values()]
       .filter((p) => p.greeted && !p.localMuted && isSpeaking(p.id))
-      .map((p) => ({ key: p.id, name: p.name, color: colorOf(p.id) }))
+      .map((p) => ({ key: p.id, name: p.name, color: colorOf(p.id) })),
+    rcBy
   } : null;
   const corner = prefs.overlayCorner || 'top left';
   const sig = JSON.stringify([on, corner, st]);
@@ -1133,7 +1141,8 @@ function broadcast(msg) {
 function myState() {
   return { type: 'state', name: state.name, muted: state.muted, sharing: !!state.screen, deafened: state.deafened, color: state.color,
            mode: state.screen ? state.mode : null,
-           movie: !!state.screen && state.mode === 'video' }; // movie: what 1.6 understands
+           movie: !!state.screen && state.mode === 'video', // movie: what 1.6 understands
+           ...rcStateFields() };
 }
 
 // joining: I'm not in the room yet (the host answers with a welcome even if it
@@ -1143,7 +1152,8 @@ function helloMsg(extra) {
   return { type: 'hello', name: state.name, muted: state.muted, sharing: !!state.screen, version: state.version,
            color: state.color, joinedAt: state.joinedAt, deafened: state.deafened, boot: state.boot,
            device: prefs.device, joining: document.body.dataset.view !== 'room',
-           peers: [...state.peers.values()].filter((p) => p.greeted && !p.lost).map((p) => p.id), ...extra };
+           peers: [...state.peers.values()].filter((p) => p.greeted && !p.lost).map((p) => p.id),
+           ...rcStateFields(), ...extra };
 }
 
 // Toast + sound the first time we learn a friend started sharing.
@@ -1162,6 +1172,7 @@ function removePeer(id, reason) {
   const p = state.peers.get(id);
   if (!p) return;
   state.peers.delete(id);
+  rcPeerGone(id);
   for (const c of [p.voice, p.screenOut, p.screenIn, p.conn, ...p.dials]) { try { c && c.close(); } catch { /* ignore */ } }
   p.dials = [];
   p.audio.srcObject = null;
@@ -1265,6 +1276,7 @@ const callOk = (c) => { const h = health(c); return h === 'up' || h === 'wait'; 
 
 function linkLost(p) {
   if (state.leaving || p.lost || !state.peers.has(p.id)) return;
+  rcPeerGone(p.id); // no remote control across a reconnect
   // Said goodbye, never finished saying hello, or too old to reconnect: gone.
   if (p.bye || !p.greeted || !heals(p)) { removePeer(p.id); return; }
   log(`lost the link to ${p.name}`);
@@ -1500,6 +1512,7 @@ function dropOldCopies(p) {
 // A friend's app restarted (it recovered from a crash): what it had asked of
 // me went with it, and calls from before the restart are dead.
 function freshStart(p) {
+  rcPeerGone(p.id);
   p.unwatched = false;
   p.view = null;
   p.sentView = null;
@@ -1704,6 +1717,21 @@ function onMessage(conn, msg) {
       const before = audioLead(p);
       p.audioDelay = Number.isFinite(d) && d > 0 ? Math.min(500, d) : null;
       if (audioLead(p) !== before) applyScreenBuffer(p);
+      break;
+    }
+    // Remote control of my PC (see "remote control (sharer)").
+    case 'rc-request': {
+      if (rcSidOk(msg.sid)) rcOnRequest(p, msg);
+      break;
+    }
+    case 'rc-in': {
+      if (!rcSidOk(msg.sid) || !state.rc.host.accepts(p.id, msg.sid)) break;
+      const lines = GSRemote.toHelperLines(msg.e);
+      if (lines.length) window.gameshare.rcInput(lines);
+      break;
+    }
+    case 'rc-end': {
+      if (rcSidOk(msg.sid)) rcOnEnd(p, msg);
       break;
     }
     // This friend now holds the room ID for newcomers.
@@ -2309,7 +2337,9 @@ async function startShare() {
     }
   }
 
+  rcStopHost('share-stop'); // (only if one survived) its input was aimed at the old picture
   state.screen = stream;
+  state.shareSource = pick.id;
   updateBitrateUi();
   addTile('me', stream, true);
   state.previewHidden = false;
@@ -2352,6 +2382,8 @@ async function applyCaptureQuality(track) {
 
 function stopShare() {
   if (!state.screen) return;
+  rcStopHost('share-stop'); // before the picture goes, so nothing is left pressed
+  state.shareSource = null;
   stopAppAudioTrack();
   state.screen.getTracks().forEach((t) => t.stop());
   state.screen = null;
@@ -2371,6 +2403,171 @@ function stopShare() {
   removeTile('me');
   updateControls();
   renderPeople();
+}
+
+/* ------------------------------------------------------------ remote control (sharer)
+ * A friend watching my screen can ask to drive my mouse and keyboard. Nothing
+ * happens until I click Allow on that one request; it ends when either of us
+ * stops it, my share stops, either of us leaves or the link between us drops
+ * (never carried across a reconnect). Who may send input, and what input is
+ * well-formed, is decided in remote-control.js; main.js runs the helper that
+ * presses the keys. */
+
+const RC = GSRemote.RC;
+let rcAskTimer = null; // gives up on an unanswered request
+let rcLive = null;     // { peerId, sid } once the helper runs and the banner shows
+
+// The controller picks a random 8-character id per request; anything that
+// isn't a short string is not one of ours.
+const rcSidOk = (sid) => typeof sid === 'string' && sid.length >= 1 && sid.length <= 16;
+const rcName = (id) => (state.peers.get(id) || {}).name || tr('Friend');
+
+// What friends learn from my hello and state: whether they can ask, and who's driving.
+function rcStateFields() {
+  return { rc: state.rc.supported && !!state.screen, rcBy: (state.rc.host.active() || {}).peerId || null };
+}
+
+function rcInit() {
+  window.gameshare.rcSupported().then((ok) => { state.rc.supported = !!ok; }).catch(() => {});
+  // The kill switch: main has already stopped the helper, this tidies up and tells the friend.
+  window.gameshare.onRcKill(() => rcStopHost('kill'));
+  window.gameshare.onRcGone(() => rcStopHost('helper-gone'));
+  $('#rcAllow').addEventListener('click', () => rcAnswer(true));
+  $('#rcDeny').addEventListener('click', () => rcAnswer(false));
+  $('#rcStop').addEventListener('click', () => rcStopHost('button'));
+}
+
+function rcOnRequest(p, msg) {
+  if (!p.greeted) return;
+  const deny = (why) => send(p, { type: 'rc-deny', sid: msg.sid, why });
+  if (!state.rc.supported || !state.screen || !state.shareSource) { deny('unsupported'); return; }
+  // One at a time, and never a prompt during a session: the controller could click it.
+  if (state.rc.host.request(p.id, msg.sid, performance.now()) === 'busy') { deny('busy'); return; }
+  clearTimeout(rcAskTimer);
+  rcAskTimer = setTimeout(rcExpire, RC.REQUEST_TIMEOUT_MS);
+  rcRender();
+  attention();
+  cue('share');
+}
+
+function rcExpire() {
+  rcAskTimer = null;
+  const h = state.rc.host;
+  const r = h.expire(performance.now());
+  if (!r) {
+    // A timer that fired a hair early: wait out the rest.
+    const pend = h.pending();
+    if (pend) rcAskTimer = setTimeout(rcExpire, Math.max(50, RC.REQUEST_TIMEOUT_MS - (performance.now() - pend.at)));
+    return;
+  }
+  const p = state.peers.get(r.peerId);
+  if (p) send(p, { type: 'rc-deny', sid: r.sid, why: 'timeout' });
+  rcRender();
+}
+
+// Clears a request nobody answered yet. why: what the friend is told (null: nothing).
+function rcCancelAsk(why) {
+  const pend = state.rc.host.pending();
+  if (!pend) return;
+  clearTimeout(rcAskTimer);
+  rcAskTimer = null;
+  state.rc.host.drop(pend.peerId);
+  const p = state.peers.get(pend.peerId);
+  if (p && why) send(p, { type: 'rc-deny', sid: pend.sid, why });
+  rcRender();
+}
+
+async function rcAnswer(allow) {
+  clearTimeout(rcAskTimer);
+  rcAskTimer = null;
+  const r = state.rc.host.answer(allow);
+  rcRender();
+  if (!r) return; // already answered, expired or withdrawn
+  const deny = (why) => { const p = state.peers.get(r.peerId); if (p) send(p, { type: 'rc-deny', sid: r.sid, why }); };
+  if (!allow) { deny('denied'); return; }
+  let ok = false;
+  try { ok = await window.gameshare.rcStart(state.shareSource); } catch (e) { console.warn('rcStart', e); }
+  // The session may have ended while the helper was starting (friend left, share stopped).
+  if (!state.rc.host.accepts(r.peerId, r.sid)) { if (ok) window.gameshare.rcStop().catch(() => {}); return; }
+  if (!ok) {
+    state.rc.host.end();
+    deny('unsupported');
+    toast(tr('Couldn’t start remote control on this PC.'), 'err');
+    broadcast(myState());
+    pushOverlay();
+    return;
+  }
+  rcLive = r;
+  const p = state.peers.get(r.peerId);
+  if (p) send(p, { type: 'rc-grant', sid: r.sid });
+  rcRender();
+  broadcast(myState());
+  pushOverlay();
+}
+
+// rc-end from a friend: they withdrew their request, or stopped controlling.
+function rcOnEnd(p, msg) {
+  const pend = state.rc.host.pending();
+  if (pend && pend.peerId === p.id && pend.sid === msg.sid) rcCancelAsk(null);
+  else if (state.rc.host.accepts(p.id, msg.sid)) rcStopHost('remote');
+}
+
+// A friend left, dropped or restarted: what they asked for or held goes with them.
+function rcPeerGone(id) {
+  const pend = state.rc.host.pending();
+  if (pend && pend.peerId === id) rcCancelAsk(null);
+  const act = state.rc.host.active();
+  if (act && act.peerId === id) rcStopHost('peer-gone');
+}
+
+// Ends the session for any reason. Safe to call when there is none.
+// reason: 'button' | 'kill' | 'share-stop' | 'peer-gone' | 'helper-gone' | 'leave' | 'remote'
+function rcStopHost(reason) {
+  // Nothing left to control: a request still waiting can't be allowed any more.
+  if (reason === 'share-stop' || reason === 'leave') rcCancelAsk('unsupported');
+  const s = state.rc.host.end();
+  if (!s) return;
+  const wasLive = !!rcLive; // (or it ended while the helper was still starting)
+  rcLive = null;
+  // Let go of anything the friend was holding before the helper goes
+  // (stopping it releases too; both make sure nothing stays pressed).
+  window.gameshare.rcInput(['u']);
+  window.gameshare.rcStop().catch(() => {});
+  const p = state.peers.get(s.peerId);
+  if (p && reason !== 'remote' && reason !== 'peer-gone') send(p, { type: 'rc-end', sid: s.sid });
+  rcRender();
+  broadcast(myState());
+  pushOverlay();
+  if (wasLive) toast(tr('Remote control ended'));
+}
+
+// The request card and the "being controlled" banner, from the session state.
+function rcRender() {
+  const pend = state.rc.host.pending();
+  const ask = $('#rcAsk');
+  ask.classList.toggle('hidden', !pend);
+  if (pend) {
+    ask.style.setProperty('--pc', colorOf(pend.peerId));
+    $('#rcAskText').textContent = tr('{name} wants to control your PC', { name: rcName(pend.peerId) });
+    $('#rcAllow').textContent = tr('Allow');
+    $('#rcDeny').textContent = tr('Deny');
+  }
+  const live = rcLive && state.rc.host.accepts(rcLive.peerId, rcLive.sid) ? rcLive : null;
+  const banner = $('#rcBanner');
+  banner.classList.toggle('hidden', !live);
+  if (live) {
+    banner.style.setProperty('--pc', colorOf(live.peerId));
+    $('#rcBannerText').textContent = tr('{name} is controlling your PC', { name: rcName(live.peerId) });
+    $('#rcStop').textContent = tr('Stop control');
+  }
+}
+
+// The overlay's extra line while someone controls my PC.
+function rcOverlayLine() {
+  const act = state.rc.host.active();
+  if (!act) return null;
+  const name = rcName(act.peerId);
+  return { key: act.peerId, name, color: colorOf(act.peerId), text: tr('{name} is controlling your PC', { name }) };
 }
 
 /* ------------------------------------------------------------ picker */
@@ -3708,6 +3905,7 @@ function setLanguage(pref) {
   if (!$('#picker').classList.contains('hidden')) { renderSources(); renderShareMode(); }
   sbRender();
   if (prefs.stats) updateStats();
+  rcRender();
   pushOverlay();
 }
 
@@ -4330,6 +4528,7 @@ function leave(silent = false) {
   news.back.clear();
   if (prefs.inRoom) { prefs.inRoom = false; savePrefs(); }
   window.gameshare.inRoom(false);
+  rcStopHost('leave');
   if (state.screen) stopShare();
   sbStop();
   closeSounds();
@@ -4746,6 +4945,7 @@ function init() {
   $('#micBtn').addEventListener('click', toggleMute);
   $('#deafenBtn').addEventListener('click', toggleDeafen);
   window.gameshare.appAudioSupported().then((ok) => { appAudio.supported = !!ok; }).catch(() => {});
+  rcInit();
   window.gameshare.version().then((v) => {
     state.version = String(v || '');
     $('#lobbyVersion').textContent = `v${state.version}`;

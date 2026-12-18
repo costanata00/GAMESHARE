@@ -303,6 +303,19 @@
     </aside>
 
     <main id="stage" class="stage">
+      <!-- Remote control of my PC: a friend's request, then who is driving (text set by renderer.js) -->
+      <div id="rcAsk" class="rc-card rc-ask hidden" role="alertdialog" aria-labelledby="rcAskText">
+        <span class="rc-dot" aria-hidden="true"></span>
+        <b id="rcAskText" class="rc-text"></b>
+        <button id="rcDeny" class="btn ghost rc-act"></button>
+        <button id="rcAllow" class="btn rc-act rc-allow"></button>
+      </div>
+      <div id="rcBanner" class="rc-card rc-banner hidden" role="status">
+        <span class="rc-dot" aria-hidden="true"></span>
+        <b id="rcBannerText" class="rc-text"></b>
+        <button id="rcStop" class="btn rc-act rc-stop"></button>
+        <kbd class="rc-kill">Ctrl+Shift+F12</kbd>
+      </div>
       <div id="emptyStage" class="empty">
         <div id="emptyInvite" class="invite">
           <h2>Waiting for friends</h2>
