@@ -50,7 +50,7 @@ contextBridge.exposeInMainWorld('gameshare', {
   // (arrives as a window 'message' event carrying the port, see below)
   onAppAudioEnded: (cb) => listen('app-audio-ended', cb),
   // Remote control (Windows sharers): a friend drives this PC after you allow it
-  rcSupported: () => ipcRenderer.invoke('rc-supported'),
+  rcSupported: () => ipcRenderer.invoke('rc-supported'), // { ok, why: 'platform' | 'needs-install' | null }
   rcStart: (sourceId) => ipcRenderer.invoke('rc-start', sourceId),
   rcInput: (lines) => ipcRenderer.send('rc-input', lines),
   rcStop: () => ipcRenderer.invoke('rc-stop'),

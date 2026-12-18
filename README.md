@@ -43,6 +43,7 @@ Everyone in a room should use the same version. GameShare tells you when a new o
 - Games in exclusive full screen may ignore the pointer position. Use **Game mouse** for those.
 - If you change the monitor's resolution, scaling or arrangement during a session, stop control and start it again.
 - Ctrl+Alt+Del can't be sent.
+- If you got 1.9 through an in-app update, reinstall GameShare from the [releases page](https://github.com/costanata00/GAMESHARE/releases/latest) once: updates don't carry the part that presses the keys, so until then friends can't control your PC (GameShare tells you when you share).
 
 **Settings** (bottom of the panel) has four pages and reopens on the one you used last:
 - **Voice:** your microphone (with a level meter: talk to test it), your speakers or headset, *Remove background noise*, *Headphones mode* and *Lower streams while friends talk*.

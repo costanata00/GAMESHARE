@@ -167,7 +167,7 @@ const state = {
   quietUntil: 0,        // no "joined" toasts until then (friends reconnecting after my restart)
   cinema: null,         // cinema mode: the id of the friend's screen that fills the window
   shareSource: null,    // capture id of what I'm sharing (remote control aims its input at it)
-  rc: { supported: false, host: GSRemote.createHost() }, // a friend controlling my PC (see "remote control (sharer)")
+  rc: { supported: false, why: null, host: GSRemote.createHost() }, // a friend controlling my PC (see "remote control (sharer)")
   rcCtl: null           // me controlling a friend's PC (see "remote control (controller)")
 };
 
@@ -2356,6 +2356,7 @@ async function startShare() {
   rcStopHost('share-stop'); // (only if one survived) its input was aimed at the old picture
   state.screen = stream;
   state.shareSource = pick.id;
+  rcInstallHint();
   updateBitrateUi();
   addTile('me', stream, true);
   state.previewHidden = false;
@@ -2438,13 +2439,26 @@ let rcLive = null;     // { peerId, sid } once the helper runs and the banner sh
 const rcSidOk = (sid) => typeof sid === 'string' && sid.length >= 1 && sid.length <= 16;
 const rcName = (id) => (state.peers.get(id) || {}).name || tr('Friend');
 
+// An in-app update to this version brings the code for remote control but not
+// its helper (updates carry only code), so friends can't control this PC until
+// GameShare is reinstalled. Said once per run, when I start sharing.
+let rcInstallHintShown = false;
+function rcInstallHint() {
+  if (state.rc.why !== 'needs-install' || rcInstallHintShown) return;
+  rcInstallHintShown = true;
+  toast(tr('To let friends control your PC, reinstall GameShare from the releases page.'), 'warn');
+}
+
 // What friends learn from my hello and state: whether they can ask, and who's driving.
 function rcStateFields() {
   return { rc: state.rc.supported && !!state.screen, rcBy: (state.rc.host.active() || {}).peerId || null };
 }
 
 function rcInit() {
-  window.gameshare.rcSupported().then((ok) => { state.rc.supported = !!ok; }).catch(() => {});
+  window.gameshare.rcSupported().then((r) => {
+    state.rc.supported = !!(r && r.ok);
+    state.rc.why = (r && r.why) || null;
+  }).catch(() => {});
   // The kill switch: main has already stopped the helper, this tidies up and tells the friend.
   window.gameshare.onRcKill(() => rcStopHost('kill'));
   window.gameshare.onRcGone(() => rcStopHost('helper-gone'));
@@ -4143,7 +4157,7 @@ async function diagnostics() {
   L.push(`Settings: quality ${state.quality} · bitrate ${prefs.bitrate === 'auto' ? 'auto' : prefs.bitrate + ' kbps'} (${Math.round(shareBitrate() / 1000)} kbps per friend) · sharing mode ${state.screen ? state.mode : prefs.shareMode + ' (not sharing)'} · headphones mode ${state.headphones ? 'on' : 'off'} · noise removal ${prefs.noiseRemoval === false ? 'off' : mic.failed ? 'failed, using the standard filter' : 'on'} · overlay ${prefs.overlay ? 'on' : 'off'} · in-game shortcuts ${prefs.globalKeys === false ? 'off' : 'on'}`);
   {
     const by = state.rc.host.active(), mine = state.rcCtl && state.rcCtl.phase === 'active' ? state.rcCtl : null;
-    L.push(`Remote control: supported ${state.rc.supported ? 'yes' : 'no'} · controlled by ${by ? rcName(by.peerId) : 'nobody'} · controlling ${mine ? rcName(mine.peerId) : 'nobody'}`);
+    L.push(`Remote control: supported ${state.rc.supported ? 'yes' : `no (${state.rc.why || 'unknown'})`} · controlled by ${by ? rcName(by.peerId) : 'nobody'} · controlling ${mine ? rcName(mine.peerId) : 'nobody'}`);
   }
   L.push(`Devices: microphone "${sel('#micSelect')}" · output "${sel('#outSelect')}"`);
   if (state.screen) {

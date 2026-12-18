@@ -506,9 +506,14 @@ function rcExe() {
     .replace('app.asar' + path.sep, 'app.asar.unpacked' + path.sep);
 }
 
-function rcSupported() {
-  return process.platform === 'win32' && process.arch === 'x64' && fs.existsSync(rcExe());
+// Whether this PC can be controlled, and if not why, so the page can say what to
+// do about it. 'needs-install': an in-app update brought the code for remote
+// control but not the helper (updates carry only code), so only reinstalling adds it.
+function rcCapability() {
+  if (process.platform !== 'win32' || process.arch !== 'x64') return { ok: false, why: 'platform' };
+  return fs.existsSync(rcExe()) ? { ok: true, why: null } : { ok: false, why: 'needs-install' };
 }
+const rcSupported = () => rcCapability().ok;
 
 function stopRc() {
   if (rcEnd) { const end = rcEnd; rcEnd = null; end(); }
@@ -522,7 +527,7 @@ function stopRc() {
   setTimeout(() => { try { p.kill(); } catch { /* ignore */ } }, 500);
 }
 
-ipcMain.handle('rc-supported', () => rcSupported());
+ipcMain.handle('rc-supported', () => rcCapability());
 
 ipcMain.handle('rc-start', (event, sourceId) => {
   stopRc();

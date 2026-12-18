@@ -477,7 +477,9 @@ const PT = {
   '{name} didn’t answer': '{name} não respondeu',
   '{name} said no': '{name} recusou',
   'Someone else is controlling {name}’s PC': 'Outra pessoa está controlando o PC de {name}',
-  '{name}’s screen can’t be controlled right now': 'A tela de {name} não pode ser controlada agora'
+  '{name}’s screen can’t be controlled right now': 'A tela de {name} não pode ser controlada agora',
+  'To let friends control your PC, reinstall GameShare from the releases page.':
+    'Para deixar seus amigos controlarem seu PC, reinstale o GameShare pela página de downloads.'
 };
 
 const LANGS = { pt: PT };
