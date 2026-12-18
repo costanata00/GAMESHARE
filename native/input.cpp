@@ -20,6 +20,10 @@
 // stopped the session, or died) it releases everything and exits, so a key can
 // never stay held down after a session.
 //
+// A shared window is brought to the front at start (right after Allow, GameShare
+// itself covers it) and again before each button press if something else is in
+// front, so the friend's clicks and keys land on what they see.
+//
 // Build (from Linux): x86_64-w64-mingw32-g++ -O2 -static -municode -o GameShareInput.exe input.cpp -ldwmapi
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -81,6 +85,31 @@ static void gone() {
   DWORD written;
   WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "GONE\n", 5, &written, nullptr);
   ExitProcess(3);
+}
+
+static HWND rootOf(HWND h) {
+  HWND r = GetAncestor(h, GA_ROOTOWNER);
+  return r ? r : h;
+}
+
+// Puts the shared window in front, unless it (or one of its own popups, say a
+// game's dialog) already is. Caller holds g_lock, or nothing else runs yet.
+static void bringToFront() {
+  if (!g_window) return;
+  // Async: a hung app must not stall us while we hold the lock (and with it any release).
+  if (IsIconic(g_hwnd)) ShowWindowAsync(g_hwnd, SW_RESTORE);
+  HWND fg = GetForegroundWindow();
+  if (fg && rootOf(fg) == rootOf(g_hwnd)) return;
+  if (SetForegroundWindow(g_hwnd)) return;
+  // Windows only lets a process take the foreground in some cases: at start we
+  // were launched by the foreground app (GameShare), later we may not be. Being
+  // the source of the last input is another such case, and a move of zero
+  // pixels counts while changing nothing (a known workaround, used by PowerToys).
+  INPUT in = {};
+  in.type = INPUT_MOUSE;
+  in.mi.dwFlags = MOUSEEVENTF_MOVE;
+  inject(&in, 1);
+  SetForegroundWindow(g_hwnd);
 }
 
 // The rectangle 'm' points are spread over, in physical pixels. False = skip the move.
@@ -161,6 +190,7 @@ static void handle(const char *line) {
       break;
     case 'b':
       if (n == 2 && within(a[0], 0, 4) && within(a[1], 0, 1)) {
+        if (a[1]) bringToFront(); // the sharer may have clicked something else since
         g_button[a[0]] = a[1] != 0;
         sendButton((int)a[0], a[1] != 0);
       }
@@ -246,7 +276,10 @@ int wmain(int argc, wchar_t **argv) {
     return 2;
   }
   InitializeCriticalSection(&g_lock);
-  if (g_window) CreateThread(nullptr, 0, watchWindow, nullptr, 0, nullptr);
+  if (g_window) {
+    bringToFront(); // allowed now: the app in front (GameShare) started us
+    CreateThread(nullptr, 0, watchWindow, nullptr, 0, nullptr);
+  }
   fprintf(stderr, "READY\n");
   fflush(stderr);
 
