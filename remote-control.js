@@ -256,15 +256,29 @@
     };
   }
 
-  // A wheel event's delta -> whole notches for 'w' (positive = down/right, as in
-  // the DOM). deltaMode 0 is pixels (about 100 per notch), 1 is lines (3 per
-  // notch), 2 is pages. Any movement counts as at least one notch, so a small
-  // delta is never lost to rounding.
-  function wheelNotches(delta, deltaMode) {
-    if (!Number.isFinite(delta) || delta === 0) return 0;
-    const per = deltaMode === 1 ? 3 : deltaMode === 2 ? 1 : 100;
-    const n = Math.ceil(Math.abs(delta) / per);
-    return delta < 0 ? -n : n;
+  // Wheel events -> whole notches for 'w' (positive = down/right, as in the DOM).
+  // deltaMode 0 is pixels (about 100 per notch), 1 is lines (3 per notch), 2 is
+  // pages. A touchpad sends many small pixel steps, so each axis keeps the
+  // fraction of a notch left over and adds the next step to it: ten steps of 10
+  // pixels make one notch, not ten. One wheel per session, so a leftover never
+  // spills into the next one.
+  function createWheel() {
+    const acc = [0, 0];
+    function axis(i, delta, per) {
+      if (!Number.isFinite(delta) || delta === 0) return 0;
+      // Round off float noise, or ten steps of 0.1 would add up to 0.9999999999999999.
+      acc[i] = Math.round((acc[i] + delta / per) * 1e9) / 1e9;
+      const n = Math.trunc(acc[i]);
+      acc[i] -= n; // keep only the fraction: a huge step is clamped, not saved up for later
+      return Math.max(-WHEEL_CLAMP, Math.min(WHEEL_CLAMP, n)) || 0; // || 0: no -0
+    }
+    return {
+      add(dx, dy, deltaMode) {
+        const per = deltaMode === 1 ? 3 : deltaMode === 2 ? 1 : 100;
+        return [axis(0, dx, per), axis(1, dy, per)];
+      },
+      reset() { acc[0] = 0; acc[1] = 0; }
+    };
   }
 
   // Which part of the desktop the helper maps 'm' moves onto, as its command-line
@@ -288,5 +302,5 @@
     return ['screen'].concat(box.map(String));
   }
 
-  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender, wheelNotches, targetFromSource };
+  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender, createWheel, targetFromSource };
 });

@@ -161,15 +161,57 @@ test('targetFromSource: one monitor without display_id, unknown display, odd inp
   assert.strictEqual(R.targetFromSource({ id: 'screen:0:0', display_id: '7' },
     [{ id: 7, bounds: { x: 0, y: 0, width: 0, height: 720 } }], (r) => r), null);
 });
-test('wheelNotches: per delta mode, rounded away from zero, zero and junk give 0', () => {
-  assert.strictEqual(R.wheelNotches(100, 0), 1);
-  assert.strictEqual(R.wheelNotches(-250, 0), -3);
-  assert.strictEqual(R.wheelNotches(4, 0), 1); // a small touchpad step still counts
-  assert.strictEqual(R.wheelNotches(-3, 1), -1);
-  assert.strictEqual(R.wheelNotches(7, 1), 3);
-  assert.strictEqual(R.wheelNotches(2, 2), 2);
-  assert.strictEqual(R.wheelNotches(0, 0), 0);
-  assert.strictEqual(R.wheelNotches(-0, 1), 0);
-  assert.strictEqual(R.wheelNotches(NaN, 0), 0);
-  assert.strictEqual(R.wheelNotches(undefined, 0), 0);
+test('createWheel: one mouse notch is one notch, in every delta mode', () => {
+  assert.deepStrictEqual(R.createWheel().add(0, 100, 0), [0, 1]);
+  assert.deepStrictEqual(R.createWheel().add(0, -100, 0), [0, -1]);
+  assert.deepStrictEqual(R.createWheel().add(0, 3, 1), [0, 1]);
+  assert.deepStrictEqual(R.createWheel().add(0, -3, 1), [0, -1]);
+  assert.deepStrictEqual(R.createWheel().add(0, 2, 2), [0, 2]);
+  assert.deepStrictEqual(R.createWheel().add(100, 0, 0), [1, 0]);
+});
+
+test('createWheel: small touchpad steps add up instead of each becoming a notch', () => {
+  for (const sign of [1, -1]) {
+    const w = R.createWheel();
+    for (let i = 1; i <= 9; i++) assert.deepStrictEqual(w.add(0, sign * 10, 0), [0, 0], 'step ' + i);
+    assert.deepStrictEqual(w.add(0, sign * 10, 0), [0, sign]);
+    assert.deepStrictEqual(w.add(0, sign * 10, 0), [0, 0]);
+  }
+});
+
+test('createWheel: the remainder carries, per axis', () => {
+  const w = R.createWheel();
+  assert.deepStrictEqual(w.add(150, -250, 0), [1, -2]);
+  assert.deepStrictEqual(w.add(50, -40, 0), [1, 0]);
+  assert.deepStrictEqual(w.add(0, -10, 0), [0, -1]);
+  assert.deepStrictEqual(w.add(0, 0, 0), [0, 0]);
+  // A step the other way eats into the leftover first.
+  const v = R.createWheel();
+  assert.deepStrictEqual(v.add(0, 60, 0), [0, 0]);
+  assert.deepStrictEqual(v.add(0, -60, 0), [0, 0]);
+  assert.deepStrictEqual(v.add(0, -100, 0), [0, -1]);
+  // reset() drops the leftover.
+  const r = R.createWheel();
+  r.add(0, 90, 0);
+  r.reset();
+  assert.deepStrictEqual(r.add(0, 10, 0), [0, 0]);
+});
+
+test('createWheel: a huge step is clamped to 10 notches and not saved up', () => {
+  const w = R.createWheel();
+  assert.deepStrictEqual(w.add(-2000, 2000, 0), [-10, 10]);
+  assert.deepStrictEqual(w.add(0, 0, 0), [0, 0]);
+  assert.deepStrictEqual(w.add(0, 10, 0), [0, 0]);
+  assert.deepStrictEqual(R.createWheel().add(0, 50, 2), [0, 10]);
+});
+
+test('createWheel: zero and junk give nothing and leave the leftover alone', () => {
+  const w = R.createWheel();
+  assert.deepStrictEqual(w.add(0, 0, 0), [0, 0]);
+  assert.deepStrictEqual(w.add(NaN, undefined, 0), [0, 0]);
+  assert.deepStrictEqual(w.add(Infinity, -Infinity, 1), [0, 0]);
+  assert.deepStrictEqual(w.add(0, 50, 0), [0, 0]);
+  assert.deepStrictEqual(w.add('x', null, 0), [0, 0]);
+  assert.deepStrictEqual(w.add(0, 50, 0), [0, 1]);
+  assert.ok(!Object.is(R.createWheel().add(-0, -0.5, 1)[1], -0));
 });

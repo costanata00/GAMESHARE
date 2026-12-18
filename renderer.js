@@ -2596,9 +2596,10 @@ function rcOverlayLine() {
  * go when the session ends, when GameShare loses focus, or when the window is
  * hidden, so nothing stays pressed on their PC.
  *
- * state.rcCtl: { peerId, sid, phase: 'asking' | 'active', sender, mode:
+ * state.rcCtl: { peerId, sid, phase: 'asking' | 'active', sender, wheel, mode:
  * 'pointer' | 'game', timer, ac, over } or null. ac removes every input
- * listener of the session at once; over: my pointer is on that screen. */
+ * listener of the session at once; over: my pointer is on that screen; wheel
+ * keeps the part of a notch a touchpad has scrolled so far. */
 
 // DOM button number -> its bit in PointerEvent.buttons (a second button
 // pressed while one is down only shows up there, on a pointermove).
@@ -2639,7 +2640,7 @@ function rcAsk(id) {
     rcStopController(true); // withdraws the request, in case it's still waiting there
     toast(tr('{name} didn’t answer', { name: p.name }));
   }, RC.REQUEST_TIMEOUT_MS + 5000);
-  state.rcCtl = { peerId: id, sid, phase: 'asking', sender: null, mode: 'pointer', timer, ac: null, over: false };
+  state.rcCtl = { peerId: id, sid, phase: 'asking', sender: null, wheel: null, mode: 'pointer', timer, ac: null, over: false };
   send(p, { type: 'rc-request', sid });
   rcRenderTile(id);
 }
@@ -2657,6 +2658,7 @@ function rcOnGrant(p, msg) {
   c.phase = 'active';
   const sid = c.sid;
   c.sender = GSRemote.createSender((e) => send(p, { type: 'rc-in', sid, e }));
+  c.wheel = GSRemote.createWheel(); // per session, so no leftover scroll carries into the next
   rcCapture(c);
   rcRenderTile(p.id);
   renderPeople();
@@ -2750,6 +2752,7 @@ function rcCapture(c) {
   const push = (ev) => { if (live()) c.sender.push(ev); };
   const locked = () => document.pointerLockElement === video;
   const full = () => document.fullscreenElement === tile;
+  const heldButtons = () => c.sender.held().filter(([k]) => k === 'b').map(([, b]) => b);
   c.over = tile.matches(':hover');
 
   // Mouse over the picture. The tile's own click / double-click (enlarge, full
@@ -2775,14 +2778,24 @@ function rcCapture(c) {
     // here; send it when it differs from what their PC has.
     if (e.button >= 0 && e.button <= 4) {
       const down = e.buttons & RC_BUTTON_BITS[e.button] ? 1 : 0;
-      const held = c.sender.held().some(([k, b]) => k === 'b' && b === e.button) ? 1 : 0;
+      const held = heldButtons().includes(e.button) ? 1 : 0;
       if (down !== held) push(['b', e.button, down]);
+    }
+    // A button let go where I couldn't see it (its pointerup went elsewhere)
+    // is no longer in e.buttons: let it go there too.
+    for (const b of heldButtons()) {
+      if (!(e.buttons & RC_BUTTON_BITS[b])) push(['b', b, 0]);
     }
   }, opts);
   video.addEventListener('pointerdown', (e) => {
     if (!live() || e.button < 0 || e.button > 4) return;
     e.preventDefault(); // no text selection, middle-click scrolling or focus change here
     e.stopPropagation();
+    // That also keeps focus where it was, say on the tile's volume slider or a
+    // GameShare field, and keys typed there stay mine. Clicking their picture
+    // means my keys are for their PC now, so let go of that field.
+    const a = document.activeElement;
+    if (a && a !== document.body && !video.contains(a) && typeof a.blur === 'function') a.blur();
     // Keep getting this pointer's events if it leaves the picture with a button held.
     if (!locked()) { try { video.setPointerCapture(e.pointerId); } catch { /* ignore */ } }
     sendMove(e); // press where the pointer is now
@@ -2801,24 +2814,27 @@ function rcCapture(c) {
   video.addEventListener('wheel', (e) => {
     if (!live()) return;
     e.preventDefault(); // no page scroll or zoom here
-    const dx = GSRemote.wheelNotches(e.deltaX, e.deltaMode);
-    const dy = GSRemote.wheelNotches(e.deltaY, e.deltaMode);
-    if (dx || dy) push(['w', dx, dy]);
+    const [dx, dy] = c.wheel.add(e.deltaX, e.deltaY, e.deltaMode);
+    if (dx || dy) push(['w', dx, dy]); // nothing until a whole notch has added up
   }, { signal: ac.signal, capture: true, passive: false });
   tile.addEventListener('pointerenter', () => { c.over = true; }, { signal: ac.signal });
   tile.addEventListener('pointerleave', () => { c.over = false; }, { signal: ac.signal });
 
   // Keys: while my pointer is on their screen, or it's full screen, every key
   // goes to their PC, GameShare's own shortcuts included (that's the point).
-  // Not while I'm typing in one of GameShare's own fields.
-  const typing = (n) => !!n && (n.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName));
+  // Not while I'm typing in one of GameShare's own fields (a slider or a
+  // checkbox isn't typing, as for push-to-talk).
+  const typing = (n) => !!n && (n.isContentEditable || ['TEXTAREA', 'SELECT'].includes(n.tagName) || isTyping(n));
   const onKey = (e) => {
-    if (!live() || !e.code || typing(e.target) || keyCapture) return;
+    if (!live() || !e.code) return;
     const down = e.type === 'keydown';
     if (down) {
+      if (typing(e.target) || keyCapture) return;
       if (!c.over && !full() && !locked()) return;
     } else if (!c.sender.held().some(([k, code]) => k === 'k' && code === e.code)) {
-      return; // only lift what went down there (it may be let go after the pointer left)
+      // Only lift what went down there. A key-up for one that did always goes,
+      // even if it's let go after the pointer left or in one of my fields.
+      return;
     }
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -2834,6 +2850,9 @@ function rcCapture(c) {
   // Esc (a browser rule) or losing focus unlocks the pointer: back to Pointer mode.
   document.addEventListener('pointerlockchange', () => {
     if (!live()) return;
+    // Game mouse doesn't capture the pointer, so a button held when the lock
+    // went would be let go somewhere I never see: let it go there now.
+    if (c.mode === 'game' && !locked()) for (const b of heldButtons()) push(['b', b, 0]);
     const mode = locked() ? 'game' : 'pointer';
     if (mode === c.mode) return;
     c.mode = mode;
