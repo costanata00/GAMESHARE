@@ -55,3 +55,83 @@ test('videoPoint handles pillarbox and bad rects', () => {
   assert.strictEqual(R.videoPoint(NaN, 0, rect, 10, 10), null);
   assert.strictEqual(R.videoPoint(0, 0, { left: 0, top: 0, width: 0, height: 0 }, 10, 10), null);
 });
+
+test('host: ask, allow, accept only that controller and sid', () => {
+  const h = R.createHost();
+  assert.strictEqual(h.request('A', 's1', 0), 'ask');
+  assert.deepStrictEqual(h.answer(true), { peerId: 'A', sid: 's1' });
+  assert.ok(h.accepts('A', 's1'));
+  assert.ok(!h.accepts('A', 'old'));
+  assert.ok(!h.accepts('B', 's1'));
+});
+test('host: second request while pending or active is busy', () => {
+  const h = R.createHost();
+  h.request('A', 's1', 0);
+  assert.strictEqual(h.request('B', 's2', 1), 'busy');
+  h.answer(true);
+  assert.strictEqual(h.request('B', 's3', 2), 'busy');
+  assert.deepStrictEqual(h.pending(), null);
+});
+test('host: deny, expiry and drop', () => {
+  const h = R.createHost();
+  h.request('A', 's1', 0);
+  assert.deepStrictEqual(h.answer(false), { peerId: 'A', sid: 's1' });
+  assert.strictEqual(h.active(), null);
+  h.request('A', 's2', 1000);
+  assert.strictEqual(h.expire(30999), null);
+  assert.deepStrictEqual(h.expire(31000), { peerId: 'A', sid: 's2' });
+  h.request('B', 's3', 0); h.answer(true);
+  assert.strictEqual(h.drop('A'), null);
+  assert.deepStrictEqual(h.drop('B'), { peerId: 'B', sid: 's3', was: 'active' });
+  assert.strictEqual(h.end(), null);
+});
+test('host: drop of a pending asker, end, and answer with nothing pending', () => {
+  const h = R.createHost();
+  assert.strictEqual(h.answer(true), null);
+  h.request('A', 's1', 0);
+  assert.deepStrictEqual(h.drop('A'), { peerId: 'A', sid: 's1', was: 'asking' });
+  assert.strictEqual(h.pending(), null);
+  h.request('A', 's2', 0); h.answer(true);
+  assert.deepStrictEqual(h.end(), { peerId: 'A', sid: 's2' });
+  assert.ok(!h.accepts('A', 's2'));
+  assert.strictEqual(h.request('B', 's3', 0), 'ask');
+});
+test('sender: coalesces moves, sums relative moves, keeps order of the rest', () => {
+  const sent = []; let tick = null;
+  const s = R.createSender((e) => sent.push(e), (fn) => { tick = fn; });
+  s.push(['m', 0.1, 0.1]); s.push(['m', 0.2, 0.2]); s.push(['b', 0, 1]); s.push(['r', 3, 4]); s.push(['r', 1, -1]);
+  tick();
+  assert.deepStrictEqual(sent, [[['m', 0.2, 0.2], ['b', 0, 1], ['r', 4, 3]]]);
+});
+test('sender: a move never jumps over a button press; schedules once per batch', () => {
+  const sent = []; const calls = [];
+  const s = R.createSender((e) => sent.push(e), (fn, ms) => calls.push([fn, ms]));
+  s.push(['m', 0.1, 0.1]); s.push(['b', 0, 1]); s.push(['m', 0.2, 0.2]);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0][1], 16);
+  calls[0][0]();
+  assert.deepStrictEqual(sent, [[['m', 0.1, 0.1], ['b', 0, 1], ['m', 0.2, 0.2]]]);
+  s.push(['b', 0, 0]);
+  assert.strictEqual(calls.length, 2);
+});
+test('sender: flush sends nothing when empty and splits long batches', () => {
+  const sent = [];
+  const s = R.createSender((e) => sent.push(e), () => {});
+  s.flush();
+  assert.deepStrictEqual(sent, []);
+  for (let i = 0; i < 70; i++) s.push(['w', 0, 1]);
+  s.flush();
+  assert.deepStrictEqual(sent.map(b => b.length), [64, 6]);
+});
+test('sender: releaseAll lifts every held key and button, once', () => {
+  const sent = [];
+  const s = R.createSender((e) => sent.push(e), () => {});
+  s.push(['k', 'KeyW', 1]); s.push(['b', 2, 1]); s.push(['k', 'KeyW', 1]); s.push(['k', 'KeyA', 1]); s.push(['k', 'KeyA', 0]);
+  assert.deepStrictEqual(s.held(), [['k', 'KeyW'], ['b', 2]]);
+  s.flush(); sent.length = 0;
+  s.releaseAll();
+  assert.deepStrictEqual(sent, [[['k', 'KeyW', 0], ['b', 2, 0]]]);
+  assert.deepStrictEqual(s.held(), []);
+  s.releaseAll();
+  assert.strictEqual(sent.length, 1);
+});

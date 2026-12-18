@@ -147,5 +147,114 @@
     return s;
   }
 
-  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid };
+  // Sharer side: at most one pending request or one active session at a time, so a
+  // second friend never gets a prompt on top of (or during) a running session.
+  function createHost() {
+    let pend = null;
+    let act = null;
+    const copy = (o) => (o ? { peerId: o.peerId, sid: o.sid } : null);
+    return {
+      request(peerId, sid, now) {
+        if (pend || act) return 'busy';
+        pend = { peerId, sid, at: now };
+        return 'ask';
+      },
+      pending() { return pend ? { peerId: pend.peerId, sid: pend.sid, at: pend.at } : null; },
+      answer(allow) {
+        if (!pend) return null;
+        const r = copy(pend);
+        if (allow) act = r;
+        pend = null;
+        return copy(r);
+      },
+      expire(now) {
+        if (!pend || now - pend.at < RC.REQUEST_TIMEOUT_MS) return null;
+        const r = copy(pend);
+        pend = null;
+        return r;
+      },
+      active() { return copy(act); },
+      accepts(peerId, sid) { return !!act && act.peerId === peerId && act.sid === sid; },
+      end() {
+        const r = copy(act);
+        act = null;
+        return r;
+      },
+      drop(peerId) {
+        if (pend && pend.peerId === peerId) {
+          const r = Object.assign(copy(pend), { was: 'asking' });
+          pend = null;
+          return r;
+        }
+        if (act && act.peerId === peerId) {
+          const r = Object.assign(copy(act), { was: 'active' });
+          act = null;
+          return r;
+        }
+        return null;
+      }
+    };
+  }
+
+  // Controller side: batches events into one send per BATCH_MS and remembers what is
+  // held down, so releaseAll() can lift it all when the session ends mid-press.
+  function createSender(send, schedule = setTimeout) {
+    let queue = [];
+    let scheduled = false;
+    const down = new Map(); // insertion order = order first pressed
+
+    function flush() {
+      scheduled = false;
+      if (!queue.length) return;
+      const q = queue;
+      queue = [];
+      for (let i = 0; i < q.length; i += RC.MAX_EVENTS) send(q.slice(i, i + RC.MAX_EVENTS));
+    }
+
+    function track(ev) {
+      const [t, a, b] = ev;
+      if (t !== 'b' && t !== 'k') return;
+      const id = t + ':' + a;
+      if (b) { if (!down.has(id)) down.set(id, [t, a]); }
+      else down.delete(id);
+    }
+
+    function push(ev) {
+      if (!Array.isArray(ev)) return;
+      track(ev);
+      const t = ev[0];
+      if (t === 'm') {
+        // Replace an earlier queued move only if nothing but moves/relative moves came
+        // after it; a move must not jump over a button press.
+        let i = queue.length - 1;
+        while (i >= 0 && queue[i][0] === 'r') i--;
+        if (i >= 0 && queue[i][0] === 'm') queue[i] = ev;
+        else queue.push(ev);
+      } else if (t === 'r' && queue.length && queue[queue.length - 1][0] === 'r') {
+        const last = queue[queue.length - 1];
+        queue[queue.length - 1] = ['r', last[1] + ev[1], last[2] + ev[2]];
+      } else {
+        queue.push(ev);
+      }
+      if (!scheduled) {
+        scheduled = true;
+        schedule(flush, RC.BATCH_MS);
+      }
+    }
+
+    function releaseAll() {
+      for (const [t, a] of down.values()) queue.push([t, a, 0]);
+      down.clear();
+      flush();
+    }
+
+    return {
+      push,
+      flush,
+      releaseAll,
+      held() { return Array.from(down.values(), v => v.slice()); }
+    };
+  }
+
+  return { RC, videoPoint, codeToScan, toHelperLines, isHelperLine, newSid, createHost, createSender };
 });
