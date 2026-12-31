@@ -340,6 +340,7 @@ button { -webkit-app-region: no-drag; }
   transition: filter .15s, background .15s, color .15s, box-shadow .15s;
 }
 .share-btn:hover { filter: brightness(1.08); }
+.share-btn[aria-disabled="true"] { opacity: .5; cursor: default; filter: none; }
 .share-btn .ctrl-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .share-btn.live { background: rgba(255,77,94,.12); color: var(--live); box-shadow: inset 0 0 0 1.5px var(--live); }
 .share-btn.live .i { -webkit-mask-image: var(--i-screen-off); }

@@ -82,6 +82,8 @@ const QUIET_MS = 6000, SHAKY_MS = 5000, GRACE_MS = 45000, REDIAL_MS = 3000;
 // Quiet but packets still arriving (their app or mine swamped): wait this long.
 const QUIET_HARD_MS = 20000;
 const HEAL_VERSION = '1.5.0'; // friends on this version or newer heal too
+const SILENT_MS = 4000;     // friends ping every second: this long without one, and their app may be dead
+const SEAT_HOLD_MS = 10000; // how long a doorman keeps a seat for someone it just let in
 
 const $ = (sel) => document.querySelector(sel);
 const el = (tag, cls, text) => {
@@ -102,7 +104,7 @@ const INVITE_PAGE = 'https://costanata00.github.io/GAMESHARE/join.html';
 const prefs = (() => {
   const d = { headphones: false, sounds: true, globalKeys: true, quality: '1080p30', shareSound: true, people: true, roomSize: DEFAULT_SIZE, lastSource: null, lastRoom: null,
               micId: '', outId: '', duck: false, duckTo: 40, sbVolume: 60, noiseRemoval: true, overlay: false, overlayCorner: 'top left', stats: false, shareMode: null, lang: 'auto', bitrate: 'auto', updateCheck: true, skipUpdate: null,
-              keys: null, ptt: false, pttKey: '', tray: false, settingsTab: 'voice', color: null, mutedWarn: true };
+              keys: null, ptt: false, pttKey: '', tray: false, settingsTab: 'voice', color: null, mutedWarn: true, friendTags: null };
   try {
     Object.assign(d, JSON.parse(localStorage.getItem('gs-prefs') || '{}'));
     // carry over settings from older versions
@@ -123,16 +125,13 @@ const prefs = (() => {
   for (const k of Object.keys(d.keys)) if (typeof d.keys[k] !== 'string' || !(k in DEFAULT_KEYS)) delete d.keys[k];
   if (typeof d.pttKey !== 'string') d.pttKey = '';
   if (!Number.isInteger(d.color) || d.color < 0 || d.color >= PLAYER_COLORS.length) d.color = null;
-  // This install, the same across restarts: a friend who comes back under a
-  // new player ID (the app died and they rejoined by hand) replaces their old,
-  // dead copy instead of taking a second seat in the room.
-  if (typeof d.device !== 'string' || !/^[a-z0-9]{8,16}$/.test(d.device)) { d.device = Math.random().toString(36).slice(2, 14); d.newDevice = true; }
+  delete d.device; // 1.8.3 sent everyone the same ID; myTag() replaced it
+  if (!d.friendTags || typeof d.friendTags !== 'object' || !d.friendTags.ids || typeof d.friendTags.ids !== 'object') d.friendTags = null;
   return d;
 })();
 function savePrefs() {
   try { localStorage.setItem('gs-prefs', JSON.stringify(prefs)); } catch { /* ignore */ }
 }
-if (prefs.newDevice) { delete prefs.newDevice; savePrefs(); }
 
 const state = {
   peer: null,
@@ -143,6 +142,7 @@ const state = {
   micReal: false,
   muted: false,
   screen: null,         // MediaStream I'm sharing
+  shareStarting: null,  // 'picking' or 'capturing' while a share is being set up
   previewHidden: false, // I closed my own preview tile (still sharing)
   deafened: false,      // I muted everyone's voice for myself
   version: '',          // this app's version, shared with friends
@@ -315,10 +315,10 @@ function checkColorClash() {
   }
 }
 
-function colorsMap() {
+function colorsMap(skip) {
   const m = {};
   if (state.peer && Number.isInteger(state.color)) m[state.peer.id] = state.color;
-  for (const p of state.peers.values()) if (p.greeted && Number.isInteger(p.color)) m[p.id] = p.color;
+  for (const p of state.peers.values()) if (p.greeted && Number.isInteger(p.color) && !(skip && skip.has(p.id))) m[p.id] = p.color;
   return m;
 }
 
@@ -1136,13 +1136,34 @@ function myState() {
            movie: !!state.screen && state.mode === 'video' }; // movie: what 1.6 understands
 }
 
+// How friends know me when I come back under a new player ID (the app died and
+// I rejoined by hand): each one gets a different random tag from me, kept for
+// this room only. Whoever shows the tag I gave you is me; nobody else has it,
+// and tags from different friends or rooms can't be matched up.
+// SEAT is the one for whoever answers at the room's address after the creator
+// left (I don't know who that is when I knock). It only frees the seat of a
+// copy of me that went silent, never replaces anyone.
+const SEAT = '*';
+function myTag(to) {
+  let t = prefs.friendTags;
+  if (!t || t.code !== state.code) t = prefs.friendTags = { code: state.code, ids: {} };
+  if (!Object.hasOwn(t.ids, to)) {
+    const old = Object.keys(t.ids).filter((id) => id !== SEAT && id !== roomId() && !state.peers.has(id));
+    for (const id of old.slice(0, -40)) delete t.ids[id];
+    t.ids[to] = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => (b & 31).toString(32)).join('');
+    savePrefs();
+  }
+  return t.ids[to];
+}
+const readTag = (v) => (typeof v === 'string' && v ? v.slice(0, 16) : null);
+
 // joining: I'm not in the room yet (the host answers with a welcome even if it
 // still remembers me, e.g. after my app restarted). peers: who I'm connected
 // to, so friends who missed someone while their link was down catch up.
-function helloMsg(extra) {
+function helloMsg(p, extra) {
   return { type: 'hello', name: state.name, muted: state.muted, sharing: !!state.screen, version: state.version,
            color: state.color, joinedAt: state.joinedAt, deafened: state.deafened, boot: state.boot,
-           device: prefs.device, joining: document.body.dataset.view !== 'room',
+           device: myTag(p.id), ...(p.id === roomId() ? { seat: myTag(SEAT) } : null), joining: document.body.dataset.view !== 'room',
            peers: [...state.peers.values()].filter((p) => p.greeted && !p.lost).map((p) => p.id), ...extra };
 }
 
@@ -1227,7 +1248,7 @@ function wireConn(conn, outgoing) {
     p.linkAt = performance.now();
     dropDials(p, conn);
     if (p.lost) linkBack(p);
-    send(p, helloMsg());
+    send(p, helloMsg(p));
     // The room ID may be a doorman (not a person): call it only once it says hello.
     if (outgoing && (conn.peer !== roomId() || p.greeted) && !callOk(p.voice)) placeVoiceCall(p);
   });
@@ -1433,6 +1454,9 @@ function heal() {
   for (const p of [...state.peers.values()]) {
     if (!p.greeted) continue;
     if (p.lost) {
+      // They were back under a new ID before the old one looked dead.
+      const back = copiesOf(p).find((q) => q.greeted && !seemsGone(q));
+      if (back) { dropOldCopies(back); continue; }
       if (now - p.lost > GRACE_MS) { removePeer(p.id, 'lost connection'); continue; }
       send(p, { type: 'ping' }); // on the old link, in case it comes back by itself
       redial(p, now);
@@ -1484,13 +1508,32 @@ async function checkQuiet(p, quiet) {
   if (!alive || quiet > QUIET_HARD_MS) linkLost(p);
 }
 
-// The same install under another player ID: that's this friend's old copy,
-// whose app died. It can't come back, so it goes now (quietly: they're here)
-// instead of holding a seat until GRACE_MS runs out.
+// Nothing suggests this friend's app is still running (or their link is down).
+function seemsGone(p) {
+  return !!p.lost || health(p.conn) !== 'up' || (heals(p) && performance.now() - Math.max(p.heardAt, p.linkAt) > SILENT_MS);
+}
+
+// Other player IDs of the same friend (see myTag).
+const copiesOf = (p) => (p.device ? [...state.peers.values()].filter((q) => q !== p && q.device === p.device) : []);
+
+// A friend is back under a new ID: what I set for them still counts.
+function keepMySettings(p) {
+  const q = copiesOf(p).find((x) => x.greeted);
+  if (!q) return;
+  p.localMuted = q.localMuted;
+  p.volume = q.volume;
+  p.streamVolume = q.streamVolume;
+  p.tileSoundOff = q.tileSoundOff;
+  p.audio.volume = p.volume;
+  applyAudio(p);
+}
+
+// Their old copy, whose app died, goes now (quietly: they're here) instead of
+// holding a seat until GRACE_MS runs out. One that still answers is left
+// alone (two PCs with the same copied profile).
 function dropOldCopies(p) {
-  if (!p.device) return;
-  for (const q of [...state.peers.values()]) {
-    if (q === p || q.device !== p.device) continue;
+  for (const q of copiesOf(p)) {
+    if (!seemsGone(q)) continue;
     log(`${q.name} is back under a new ID: dropping the old one`);
     q.greeted = false; // no "left" toast
     removePeer(q.id);
@@ -1540,7 +1583,8 @@ function onMessage(conn, msg) {
       p.color = Number.isInteger(msg.color) && msg.color >= 0 && msg.color < PLAYER_COLORS.length ? msg.color : null;
       p.joinedAt = Number(msg.joinedAt) || 0;
       p.deafened = !!msg.deafened;
-      if (typeof msg.device === 'string') p.device = msg.device.slice(0, 16);
+      p.device = readTag(msg.device) || p.device;
+      if (joined) keepMySettings(p);
       dropOldCopies(p);
       if (restarted) freshStart(p);
       // Their share ended while we couldn't hear about it.
@@ -1554,7 +1598,7 @@ function onMessage(conn, msg) {
         }
       }
       // Answer every first-hand hello so a hello lost at connect time heals itself.
-      if (!msg.reply) send(p, helloMsg({ reply: true }));
+      if (!msg.reply) send(p, helloMsg(p, { reply: true }));
       if (p.outgoing && !callOk(p.voice)) placeVoiceCall(p);
 
       // Welcome newcomers, and friends coming back after their app restarted.
@@ -1570,7 +1614,9 @@ function onMessage(conn, msg) {
                   maxPeople: state.maxPeople, colors: colorsMap(), color: state.color, joinedAt: state.joinedAt });
       }
       checkColorClash();
-      if (state.doorman && (joined || restarted)) send(p, { type: 'doorman' });
+      // Also on a reconnect: they may have missed either one while cut off.
+      if (state.doorman && (joined || !msg.reply)) send(p, { type: 'doorman' });
+      if (amHolder() && !msg.reply) send(p, { type: 'room-size', max: state.maxPeople });
       // (Right after my app restarted, everyone "joins" again: no toasts for that.)
       if (joined && !state.leaving && !p.outgoing && document.body.dataset.view === 'room' && performance.now() > state.quietUntil) {
         toast(tr('{name} joined', { name: p.name }), 'ok');
@@ -1711,7 +1757,13 @@ function onMessage(conn, msg) {
       state.doormanOwner = p.id;
       clearTimeout(state.claim);
       state.claim = null;
+      send(p, { type: 'seat', tag: myTag(SEAT) });
       renderPeople();
+      break;
+    }
+    // I hold the room ID: how to recognise them if they come knocking again.
+    case 'seat': {
+      p.seat = readTag(msg.tag);
       break;
     }
   }
@@ -1756,18 +1808,27 @@ function keepRoomOpen(attempt = 0) {
 }
 
 function wireDoorman(d) {
+  // People I let in who haven't reached me directly yet: id -> { until, seat }.
+  const held = new Map();
   d.on('connection', (conn) => {
     conn.on('data', (msg) => {
       if (!msg || msg.type !== 'hello') return;
-      // Their old copy (same install, the app died) doesn't count as a seat.
-      const device = typeof msg.device === 'string' ? msg.device.slice(0, 16) : null;
-      const members = [...state.peers.values()].filter((p) => p.greeted && !(device && p.device === device && p.id !== conn.peer)).map((p) => p.id);
+      // Their old copy (the app died) doesn't count: not its seat, not its colour.
+      const seat = readTag(msg.seat), device = readTag(msg.device); // device: 1.8.3
+      const old = new Set([...state.peers.values()].filter((p) => p.id !== conn.peer && seemsGone(p) &&
+        ((seat && p.seat === seat) || (device && p.device === device))).map((p) => p.id));
+      const members = [...state.peers.values()].filter((p) => p.greeted && !old.has(p.id)).map((p) => p.id);
       const isMember = members.includes(conn.peer);
-      if (!isMember && members.length + 1 >= state.maxPeople) {
+      const now = performance.now();
+      for (const [id, h] of held) {
+        if (now > h.until || id === conn.peer || members.includes(id) || (seat && h.seat === seat)) held.delete(id);
+      }
+      if (!isMember && members.length + held.size + 1 >= state.maxPeople) {
         conn.send({ type: 'full', max: state.maxPeople });
       } else {
+        if (!isMember) held.set(conn.peer, { until: now + SEAT_HOLD_MS, seat });
         conn.send({ type: 'welcome', doorman: true, owner: state.peer.id, peers: [state.peer.id, ...members.filter((id) => id !== conn.peer)],
-                    maxPeople: state.maxPeople, colors: colorsMap() });
+                    maxPeople: state.maxPeople, colors: colorsMap(old) });
       }
       setTimeout(() => { try { conn.close(); } catch { /* ignore */ } }, 3000);
     });
@@ -2275,12 +2336,26 @@ function retuneAll() {
 
 /* ------------------------------------------------------------ screen share */
 
+// One at a time: setting up takes a while (the picker, then up to 5 s for the
+// app's sound), and state.screen is only set at the end.
 async function startShare() {
+  if (state.screen || state.shareStarting) return;
+  state.shareStarting = 'picking';
+  try { await setUpShare(state.peer); } catch (e) { console.warn('share', e); }
+  state.shareStarting = null;
+  updateControls();
+}
+
+async function setUpShare(room) {
   const pick = await openPicker();
-  if (!pick) return;
+  const left = () => state.leaving || !state.peer || state.peer !== room; // left the room meanwhile
+  if (!pick || left()) return;
+  state.shareStarting = 'capturing';
+  updateControls();
   await setQuality(pick.quality);
 
   await window.gameshare.chooseSource(pick.id);
+  if (left()) return;
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
@@ -2292,23 +2367,31 @@ async function startShare() {
 
   const track = stream.getVideoTracks()[0];
   if (!track) { stream.getTracks().forEach((t) => t.stop()); return; }
+  // Left the room, or the shared window was closed ('ended' won't fire again).
+  const over = () => left() || track.readyState === 'ended';
   await applyCaptureQuality(track);
-  track.addEventListener('ended', stopShare);
+  track.addEventListener('ended', () => { if (state.screen === stream) stopShare(); });
 
-  state.mode = pick.mode === 'video' ? 'video' : 'game';
-  state.shareName = pick.name || '';
-  state.screenSound = { sound: 'none' };
-  if (pick.audio) {
+  let sound = { sound: 'none' };
+  if (pick.audio && !over()) {
     try {
       stream.addTrack(await startAppAudioTrack(pick.id));
-      state.screenSound = appAudio.info;
+      sound = appAudio.info;
     } catch (e) {
       console.warn('app audio', e);
       stopAppAudioTrack();
-      toast(tr('Sharing without sound: {why}.', { why: audioWhy(e.message) }), 'warn');
+      if (!over()) toast(tr('Sharing without sound: {why}.', { why: audioWhy(e.message) }), 'warn');
     }
   }
+  if (over()) {
+    stopAppAudioTrack();
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
 
+  state.mode = pick.mode === 'video' ? 'video' : 'game';
+  state.shareName = pick.name || '';
+  state.screenSound = sound;
   state.screen = stream;
   updateBitrateUi();
   addTile('me', stream, true);
@@ -3678,6 +3761,7 @@ function updateControls() {
   $('#overlayCorner').value = prefs.overlayCorner || 'top left';
   const shareBtn = $('#shareBtn');
   shareBtn.classList.toggle('live', !!state.screen);
+  shareBtn.setAttribute('aria-disabled', String(state.shareStarting === 'capturing')); // not 'disabled': keeps the keyboard focus
   shareBtn.querySelector('.ctrl-label').textContent = state.screen ? tr('Stop sharing') : tr('Share screen');
 }
 
@@ -4108,7 +4192,10 @@ function createPeer(id) {
 
 function wirePeer(peer) {
   peer.on('connection', (conn) => {
-    if (state.peers.size >= MAX_LIMIT - 1 && !state.peers.has(conn.peer)) {
+    // Friends who seem gone don't count: this may be one of them, back under a
+    // new ID. Their hello tells, and the room size is checked then.
+    const here = [...state.peers.values()].filter((p) => !p.greeted || !seemsGone(p)).length;
+    if (!state.peers.has(conn.peer) && (here >= MAX_LIMIT - 1 || state.peers.size >= MAX_LIMIT * 2)) {
       conn.on('open', () => { conn.send({ type: 'full', max: state.maxPeople }); setTimeout(() => conn.close(), 3000); });
       return;
     }
@@ -4331,6 +4418,7 @@ function leave(silent = false) {
   if (prefs.inRoom) { prefs.inRoom = false; savePrefs(); }
   window.gameshare.inRoom(false);
   if (state.screen) stopShare();
+  if (pickerResolve) closePicker(null); // was still picking what to share
   sbStop();
   closeSounds();
   if (sayBye) broadcast({ type: 'bye' });
