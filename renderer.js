@@ -2193,9 +2193,10 @@ async function nudgeEncoder(pc, p) {
  *    frame rate (see tuneSenders), and back once it moves again;
  *  - a browser window that stays black while its sound plays: a streaming
  *    site's copy protection, most likely. Say so once (see checkBlackShare);
+ *  - whether the graphics card keeps up. Say so once too (see encoderBusy);
  *  - how long the app's sound waits before it's sent, for the viewers' lip
  *    sync (see applyScreenBuffer). */
-const share = { srcFps: null, lastSrc: null, still: false, probe: null, canvas: null, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0 };
+const share = { srcFps: null, lastSrc: null, still: false, probe: null, canvas: null, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0, busySince: null, busyTold: false };
 const STILL_BELOW_KBPS = 150, MOVING_ABOVE_KBPS = 400;
 
 function dropProbe() {
@@ -2204,8 +2205,22 @@ function dropProbe() {
 
 function resetShareWatch() {
   dropProbe();
-  Object.assign(share, { srcFps: null, lastSrc: null, still: false, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0 });
+  Object.assign(share, { srcFps: null, lastSrc: null, still: false, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0, busySince: null, busyTold: false });
   closeNotice('drm');
+  closeNotice('gpu-limit');
+}
+
+// The graphics card can't keep up: at 60 fps there are under 17 ms for each
+// picture, and the encoder has needed more than BUSY_MS for a while. One sample
+// per look; encodeMs is null when it isn't known, and the wait starts again.
+// True once per share.
+const BUSY_MS = 20, BUSY_FOR_MS = 10000, BUSY_MIN_FPS = 20;
+function encoderBusy({ fps, encodeMs, now }) {
+  if (share.busyTold) return false;
+  if (fps !== 60 || !(encodeMs > BUSY_MS)) { share.busySince = null; return false; }
+  if (share.busySince === null) share.busySince = now;
+  share.busyTold = now - share.busySince >= BUSY_FOR_MS;
+  return share.busyTold;
 }
 
 async function watchShare() {
@@ -2228,7 +2243,11 @@ async function watchShare() {
         if (r.type === 'outbound-rtp' && r.kind === 'video') out = r;
       });
     } catch { /* ignore */ }
-    if (frames != null && out) { src = { call, frames, bytes: out.bytesSent || 0, t: out.timestamp, held: out.qualityLimitationReason === 'bandwidth' }; break; }
+    if (frames != null && out) {
+      src = { call, frames, bytes: out.bytesSent || 0, t: out.timestamp, held: out.qualityLimitationReason === 'bandwidth',
+              native: isNative(), encoded: out.framesEncoded || 0, encodeS: out.totalEncodeTime || 0, hw: out.powerEfficientEncoder };
+      break;
+    }
   }
   if (state.screen !== stream) return;
   const last = share.lastSrc;
@@ -2242,6 +2261,16 @@ async function watchShare() {
     if (still !== share.still) { share.still = still; retuneAll(); }
   } else if (kbps == null && share.still) { share.still = false; retuneAll(); }
   checkBlackShare();
+  // Not across a swap (the two captures load the card differently), and not for
+  // a software encoder: that's the processor's time. Nor with few pictures: a
+  // still window sends about 2 a second, and an idle card takes its time.
+  const encoded = dt > 1000 && src.native === last.native && src.hw !== false ? src.encoded - last.encoded : 0;
+  const encodeMs = encoded > 0 && encoded * 1000 >= BUSY_MIN_FPS * dt ? ((src.encodeS - last.encodeS) * 1000) / encoded : null;
+  if (twoCaptures(state.capture.pick) && encoderBusy({ fps: QUALITY[state.quality].fps, encodeMs, now: src && src.t })) {
+    note(`the encoder takes ${Math.round(encodeMs)} ms per picture: showed the graphics card notice`);
+    showNotice('gpu-limit', tr('Your graphics card is at its limit'),
+      tr('Friends may see a choppy picture and your game may slow down. Share at 30 fps, or limit your game’s frame rate.'));
+  }
   // Tell each viewer how long the sound waits here (when it changed by 5 ms or more).
   const st = appAudio.stat;
   const fresh = st && st.delayMs != null && performance.now() - st.at < 5000;
@@ -2386,7 +2415,8 @@ function retuneAll() {
  *  - compatible: everything else, and whenever the native one can't start, or
  *    fails halfway. Chromium's own (getDisplayMedia). */
 const isNative = () => !!state.capture && state.capture.kind === 'native';
-const wantsNative = (pick) => pick.kind === 'window' && window.gameshare.platform === 'win32' && prefs.capture === 'auto' && !state.gpuCrashed;
+const twoCaptures = (pick) => pick.kind === 'window' && window.gameshare.platform === 'win32'; // there is a choice
+const wantsNative = (pick) => twoCaptures(pick) && prefs.capture === 'auto' && !state.gpuCrashed;
 const nativeQuality = () => ({ fps: QUALITY[state.quality].fps, height: QUALITY[state.quality].h });
 const leftRoom = (room) => state.leaving || !state.peer || state.peer !== room;
 
@@ -2434,6 +2464,7 @@ function blameCapture() {
   prefs.captureCrashes++;
   if (prefs.captureCrashes >= 2) {
     prefs.capture = 'compatible';
+    updateControls(); // Settings may be open
     showNotice('capture', tr('Window capture set to compatible'),
       tr('The new capture made the graphics driver restart twice. You can turn it back on in Settings → Sharing.'));
   }
@@ -2673,6 +2704,7 @@ async function setQuality(q) {
   $('#qualitySelect').value = q;
   $('#pickerQuality').value = q;
   updateBitrateUi();
+  if (QUALITY[q].fps !== 60) closeNotice('gpu-limit'); // its advice was taken
   if (isNative()) winCapture.quality(nativeQuality());
   if (state.screen) {
     const track = state.screen.getVideoTracks()[0];
@@ -3822,14 +3854,16 @@ function describeIn(s, compact, L = tr, p = null) {
   ].filter(Boolean).join('\n');
 }
 
-// My own share, for my preview's stats and the report: mode, the frame rate
-// the shared window really produces, and the sound's bitrate and wait.
+// My own share, for my preview's stats and the report: mode, how a window is
+// captured, the frame rate it really produces, and the sound's bitrate and wait.
 function describeShare(sndKbps, compact, L = tr) {
   const st = appAudio.stat;
   const hasSound = !!state.screen && state.screen.getAudioTracks().length > 0;
-  if (compact) return state.mode === 'video' ? L('Video mode') : '';
+  const how = state.capture && twoCaptures(state.capture.pick) ? L(isNative() ? 'native capture' : 'compatible capture') : '';
+  if (compact) return [state.mode === 'video' ? L('Video mode') : '', how].filter(Boolean).join(' · ');
   return [
     L(state.mode === 'video' ? 'Video mode' : 'Game mode'),
+    how,
     share.srcFps != null ? L('source {n} fps', { n: Math.round(share.srcFps) }) + (share.still ? ` (${L('still: keeping it sharp')})` : '') : '',
     hasSound && sndKbps != null ? L('sound {n} kbps', { n: sndKbps }) : '',
     hasSound && st && st.delayMs != null ? L('sound waits {n} ms', { n: Math.round(st.delayMs) }) : ''
@@ -3922,10 +3956,13 @@ async function diagnostics() {
     L.push(`Me (${state.name}): ${state.muted ? 'muted' : 'mic on'}${state.micReal ? '' : ' (no microphone found)'} · ${state.deafened ? 'voices muted' : 'hearing voices'} · ${state.screen ? 'sharing' : 'not sharing'}`);
   }
   L.push(`Settings: quality ${state.quality} · bitrate ${prefs.bitrate === 'auto' ? 'auto' : prefs.bitrate + ' kbps'} (${Math.round(shareBitrate() / 1000)} kbps per friend) · sharing mode ${state.screen ? state.mode : prefs.shareMode + ' (not sharing)'} · headphones mode ${state.headphones ? 'on' : 'off'} · noise removal ${prefs.noiseRemoval === false ? 'off' : mic.failed ? 'failed, using the standard filter' : 'on'} · overlay ${prefs.overlay ? 'on' : 'off'} · in-game shortcuts ${prefs.globalKeys === false ? 'off' : 'on'}`);
+  if (window.gameshare.platform === 'win32') {
+    L.push(`Window capture: ${prefs.capture === 'auto' ? 'automatic' : 'compatible'}${state.gpuCrashed ? ' (native capture off until GameShare is reopened: the graphics process died during one)' : ''} · graphics crashes counted: ${prefs.captureCrashes}`);
+  }
   L.push(`Devices: microphone "${sel('#micSelect')}" · output "${sel('#outSelect')}"`);
   if (state.screen) {
     const st = appAudio.stat;
-    L.push(`My share: ${describeShare(null, false, trEn)}${st ? ` · sound buffer: reserve ${Math.round(st.marginMs)} ms, ran dry ${st.dry}× in the last second${appAudio.direct ? '' : ' · sound through the page (no direct line)'}` : ''}`);
+    L.push(`My share: ${describeShare(null, false, trEn)}${state.capture.why ? ` · native capture failed: ${state.capture.why}` : ''}${st ? ` · sound buffer: reserve ${Math.round(st.marginMs)} ms, ran dry ${st.dry}× in the last second${appAudio.direct ? '' : ' · sound through the page (no direct line)'}` : ''}`);
   }
   for (const p of state.peers.values()) {
     if (!p.greeted) continue;
@@ -4017,6 +4054,8 @@ function updateControls() {
   $('#mutedWarnBtn').setAttribute('aria-checked', String(prefs.mutedWarn !== false));
   updateDuckUi();
   updateBitrateUi();
+  $('#captureRow').classList.toggle('hidden', window.gameshare.platform !== 'win32');
+  $('#captureSelect').value = prefs.capture;
   $('#soundsBtn').setAttribute('aria-checked', String(!!prefs.sounds));
   $('#globalKeysBtn').setAttribute('aria-checked', String(prefs.globalKeys !== false));
   $('#noiseBtn').setAttribute('aria-checked', String(prefs.noiseRemoval !== false && !mic.failed));
@@ -5247,6 +5286,17 @@ function init() {
       retuneAll();
       toast(tr('Bitrate updated'));
     }
+  });
+  // From the next share on (see wantsNative).
+  $('#captureSelect').addEventListener('change', (e) => {
+    prefs.capture = e.target.value;
+    if (prefs.capture === 'auto') {
+      prefs.captureCrashes = 0; // another chance
+      closeNotice('capture'); // not true any more
+    }
+    if (prefs.capture === 'auto' && state.gpuCrashed) toast(tr('Automatic capture comes back when you reopen GameShare.'), 'warn');
+    else if (state.screen) toast(tr('Applies from your next share.'));
+    savePrefs();
   });
   $('#qualitySelect').value = state.quality;
   $('#qualitySelect').addEventListener('change', (e) => setQuality(e.target.value));

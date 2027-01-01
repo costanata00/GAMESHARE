@@ -5,6 +5,9 @@
 //     --friend-app <folder>   run the friends from another copy of GameShare,
 //                             such as a checkout of an older version
 //     --show                  show the GameShare windows (they stay hidden)
+//     --pictures <folder>     save pictures of Settings → Sharing there, one per
+//                             language, to look at (nothing else runs, unless named).
+//                             Shows the GameShare window for a few seconds
 //
 // Each app has a throwaway profile. The only window on screen is the one being
 // shared (see ../capture/probe.js), and it never takes the focus. Windows only;
@@ -91,6 +94,8 @@ function main() {
   };
   const SHOW = !!option('--show', 0);
   const FRIEND_APP = path.resolve(option('--friend-app', 1) || ROOT);
+  const PICTURES = option('--pictures', 1);
+  if (PICTURES) names.push('pictures');
 
   // require('electron') downloads the program when it's missing, so look first.
   function findElectron() {
@@ -140,7 +145,7 @@ function main() {
     let hwnd = null;
     const { child, exited } = start(t, [PROBE, String(width), String(height)], (line) => { hwnd = (/^HWND (\d+)$/.exec(line) || [])[1] || hwnd; });
     await until('the window to share', () => hwnd, 15_000);
-    return { hwnd, close: () => { child.stdin.write('close\n'); return exited; } };
+    return { hwnd, still: (on) => child.stdin.write(`still ${on ? 'on' : 'off'}\n`), close: () => { child.stdin.write('close\n'); return exited; } };
   }
 
   async function openApp(t, name, folder = ROOT) {
@@ -802,6 +807,330 @@ function main() {
       await picturesCome(friend, 10_000);
       await fellBack(t, me);
     },
+
+    /* What the person sees */
+
+    async setting(t) {
+      const [probe, me] = await Promise.all([openProbe(t, 640, 360), openApp(t, 'Host')]);
+      const pick = (value) => me.page((value) => {
+        $('#captureSelect').value = value;
+        $('#captureSelect').dispatchEvent(new Event('change'));
+      }, [value]);
+      const now = () => me.page(() => [$('#captureSelect').value, prefs.capture, JSON.parse(localStorage.getItem('gs-prefs')).capture, prefs.captureCrashes]);
+
+      // Only on Windows. (The same function, told that this is another system.)
+      const shown = () => me.page(() => !$('#captureRow').classList.contains('hidden'));
+      const code = await me.page(() => String(updateControls));
+      await me.page(`() => ((window) => (${code})())({ gameshare: { platform: 'darwin' } })`);
+      assert.equal(await shown(), false);
+      await me.page(() => { updateControls(); });
+      assert.equal(await shown(), true);
+
+      // The second crash changes it. Changed back, the count starts again, but
+      // after a crash there's no native capture until GameShare is reopened, and
+      // the person is told. The notice of the second crash isn't true any more.
+      // -> [toasts about reopening, is that notice there?, toasts about the next share]
+      const told = () => me.page(() => {
+        const count = (text) => [...document.querySelectorAll('#toasts .toast-msg')].filter((m) => m.textContent === text).length;
+        return [count(tr('Automatic capture comes back when you reopen GameShare.')), notices.has('capture'), count(tr('Applies from your next share.'))];
+      });
+      await me.page(() => { prefs.captureCrashes = 1; nativeFailedAt = performance.now(); blameCapture(); });
+      assert.deepEqual(await now(), ['compatible', 'compatible', 'compatible', 2]);
+      assert.deepEqual(await told(), [0, true, 0]);
+      await pick('auto');
+      assert.deepEqual(await now(), ['auto', 'auto', 'auto', 0]);
+      assert.deepEqual(await told(), [1, false, 0]);
+      assert.equal(await me.page(() => wantsNative({ kind: 'window' })), false);
+      assert.match(await me.page(() => diagnostics()), /Window capture: automatic \(native capture off until GameShare is reopened/);
+
+      // Opening the page again reads the settings as opening GameShare does.
+      await pick('compatible');
+      await me.page(() => { sessionStorage.removeItem('gs-gpu-crashed'); });
+      await me.main(async () => {
+        const contents = await page;
+        const loaded = new Promise((done) => contents.once('did-finish-load', done));
+        contents.reload();
+        await loaded;
+      });
+      await me.until('the version', () => !!state.version);
+      assert.deepEqual(await now(), ['compatible', 'compatible', 'compatible', 0]);
+
+      // A change counts from the next share on.
+      const next = async () => {
+        await me.page(() => { stopShare(); });
+        await nothingLeft(me);
+        await share(me, probe);
+      };
+      await me.page(() => { $('#nameInput').value = 'Host'; });
+      await createRoomIn(me);
+      await pick('auto');
+      assert.deepEqual(await told(), [0, false, 0]); // no crash since the reload, and not sharing yet
+      await share(me, probe);
+      await pick('compatible');
+      assert.deepEqual(await told(), [0, false, 1]);
+      await wait(300);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await next();
+      assert.deepEqual(await captureOf(me), { kind: 'compatible', why: null });
+      await pick('auto');
+      await wait(300);
+      assert.deepEqual(await captureOf(me), { kind: 'compatible', why: null });
+      await next();
+      assert.deepEqual(await captureOf(me), NATIVE);
+      assert.equal((await me.helpers()).started, 2);
+      // Sharing, and after a crash: only the one about reopening.
+      await me.page(() => { $('#toasts').replaceChildren(); state.gpuCrashed = true; });
+      await pick('auto');
+      assert.deepEqual(await told(), [1, false, 0]);
+    },
+
+    // 1080p, to get the hardware encoder: only its times count.
+    async stats(t) {
+      const { probe, me, friend } = await room(t, 1920, 1080);
+      await me.page(() => {
+        window.encodes = [];
+        const real = encoderBusy;
+        encoderBusy = (sample) => { window.encodes.push(sample); return real(sample); };
+      });
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await watch(friend);
+      // My preview's numbers, then what a small preview says about the share.
+      const preview = (lang) => me.page(async (lang) => {
+        setLanguage(lang);
+        await updateStats();
+        return [tiles.get('me').tile.querySelector('.tile-stats').textContent, describeShare(null, true)];
+      }, [lang]);
+      for (const text of await preview('en')) assert.match(text, /native capture/);
+      for (const text of await preview('pt')) assert.match(text, /captura nativa/);
+      assert.match(await me.page(() => diagnostics()), /My share: .*native capture/);
+
+      await me.until('the encoder\'s time per picture', () => window.encodes.some((s) => s.encodeMs), 15_000);
+      const { fps, encodeMs } = await me.page(() => window.encodes.find((s) => s.encodeMs));
+      assert.equal(fps, 60);
+      assert.ok(encodeMs > 0.2 && encodeMs < 500, `not in milliseconds? ${encodeMs}`);
+      t.notes.push(`${encodeMs.toFixed(1)} ms per picture`);
+
+      // Only to know: how long a picture takes while the window stands still.
+      probe.still(true);
+      await wait(1000);
+      const still = await me.page(async () => {
+        const pc = [...state.peers.values()].find((p) => p.screenOut).screenOut.peerConnection;
+        const look = async () => [...(await pc.getStats()).values()].find((r) => r.type === 'outbound-rtp' && r.kind === 'video');
+        const before = await look();
+        await new Promise((done) => setTimeout(done, 5000));
+        const after = await look();
+        const pictures = after.framesEncoded - before.framesEncoded;
+        return { fps: pictures / 5, ms: pictures ? ((after.totalEncodeTime - before.totalEncodeTime) * 1000) / pictures : 0 };
+      });
+      t.notes.push(`standing still: ${still.ms.toFixed(1)} ms, ${still.fps.toFixed(1)} fps`);
+      probe.still(false);
+
+      await killHelper(me);
+      await me.until('the swap', SWAPPED);
+      const { why } = await captureOf(me);
+      for (const text of await preview('en')) {
+        assert.match(text, /compatible capture/);
+        assert.ok(!text.includes(why), `too much for a preview: ${text}`);
+      }
+      for (const text of await preview('pt')) assert.match(text, /captura compatível/);
+      const report = await me.page(() => diagnostics());
+      assert.match(report, /My share: .*compatible capture/);
+      assert.ok(report.includes(`native capture failed: ${why}`), report);
+      // There is only one way to capture a whole screen: nothing to say.
+      assert.doesNotMatch(await me.page(() => {
+        const { pick } = state.capture;
+        state.capture.pick = { ...pick, kind: 'screen' };
+        const text = describeShare(null, false, trEn);
+        state.capture.pick = pick;
+        return text;
+      }), /capture/);
+    },
+
+    // Made-up numbers and a made-up clock: nothing is shared.
+    async 'limit-notice'(t) {
+      const me = await openApp(t, 'Host');
+      // Samples are [second, ms per picture, fps]. At which seconds is it true?
+      const busy = (samples) => me.page((samples) => {
+        resetShareWatch();
+        return samples.filter(([at, encodeMs, fps]) => encoderBusy({ fps, encodeMs, now: at * 1000 })).map(([at]) => at);
+      }, [samples]);
+      const every3s = (from, to, encodeMs, fps = 60) => Array.from({ length: (to - from) / 3 + 1 }, (_, i) => [from + 3 * i, encodeMs, fps]);
+      assert.deepEqual(await busy(every3s(0, 9, 21)), []);
+      assert.deepEqual(await busy(every3s(0, 60, 21)), [12]);
+      assert.deepEqual(await busy(every3s(0, 60, 20)), []);
+      assert.deepEqual(await busy(every3s(0, 60, 40, 30)), []);
+      for (const pause of [19, null]) { // null: not known
+        assert.deepEqual(await busy([...every3s(0, 9, 21), [12, pause, 60], ...every3s(15, 24, 21)]), []);
+        assert.deepEqual(await busy([...every3s(0, 9, 21), [12, pause, 60], ...every3s(15, 60, 21)]), [27]);
+      }
+
+      // The whole way, from a viewer's numbers: 15 looks, 3 s apart. At which of
+      // them does the notice appear?
+      const noticed = (what) => me.page(async ({ ms = 25, source = 'window', quality = '1080p60', hardware = true, fps = 60, swapAt }) => {
+        resetShareWatch();
+        state.quality = quality;
+        state.screen = new MediaStream();
+        state.capture = { kind: 'native', why: null, pick: { kind: source }, stream: state.screen };
+        let look = 0, last;
+        const getStats = async () => new Map([
+          [1, { type: 'media-source', kind: 'video', frames: 180 * look }],
+          [2, { type: 'outbound-rtp', kind: 'video', timestamp: 3000 * look, bytesSent: 1e6 * look,
+                framesEncoded: 3 * fps * look, totalEncodeTime: 3 * fps * look * ms / 1000, powerEfficientEncoder: hardware }],
+        ]);
+        state.peers.set('x', { name: 'Friend', lost: 1, screenOut: { peerConnection: { connectionState: 'connected', getStats, getSenders: () => [] } } });
+        const at = [];
+        for (; look < 15; look++) {
+          if (look === swapAt) state.capture.kind = 'compatible';
+          await watchShare();
+          const notice = notices.get('gpu-limit');
+          if (notice && notice !== last) {
+            at.push(look);
+            window.said = [...notice.querySelectorAll('b, p')].map((n) => n.textContent);
+          }
+          last = notice;
+        }
+        state.peers.clear();
+        state.screen = state.capture = null;
+        resetShareWatch(); // as stopShare() does
+        if (notices.size) at.push('still there');
+        return at;
+      }, [what]);
+      // The first look has nothing to compare with, so the count starts at 1.
+      for (const [lang, ...text] of [
+        ['en', 'Your graphics card is at its limit',
+          'Friends may see a choppy picture and your game may slow down. Share at 30 fps, or limit your game’s frame rate.'],
+        ['pt', 'Sua placa de vídeo está no limite',
+          'Os amigos podem ver a imagem engasgando, e seu jogo pode ficar mais lento. Compartilhe em 30 fps ou limite o fps do jogo.'],
+      ]) {
+        await me.page((lang) => { setLanguage(lang); }, [lang]);
+        assert.deepEqual(await noticed({}), [5]);
+        assert.deepEqual(await me.page(() => window.said), text);
+      }
+      assert.deepEqual(await noticed({ swapAt: 3 }), [8]);
+      assert.deepEqual(await noticed({ swapAt: 7 }), [5]);
+      assert.deepEqual(await noticed({ ms: 19 }), []);
+      assert.deepEqual(await noticed({ quality: '1080p30' }), []);
+      assert.deepEqual(await noticed({ hardware: false }), []); // that's the processor's time
+      assert.deepEqual(await noticed({ source: 'screen' }), []);
+      assert.deepEqual(await noticed({ fps: 2 }), []); // a window that stands still
+
+      // Sharing at 30 fps is what it asks for, so then it goes away.
+      assert.deepEqual(await me.page(async () => {
+        state.quality = '1080p30';
+        showNotice('gpu-limit', '', '');
+        const open = [];
+        for (const q of ['1080p60', '720p30']) { await setQuality(q); open.push(notices.has('gpu-limit')); }
+        return open;
+      }), [true, false]);
+    },
+
+    async pictures(t) {
+      assert.ok(PICTURES, 'say where to save them: --pictures <folder>');
+      const fileOf = (lang) => path.resolve(PICTURES, `sharing-${lang}.png`);
+      fs.mkdirSync(PICTURES, { recursive: true });
+      for (const lang of ['en', 'pt']) fs.rmSync(fileOf(lang), { force: true }); // none from an earlier run, if this one fails
+      const me = await openApp(t, 'Host');
+      await createRoomIn(me);
+      // Hidden windows hand out pictures of what they showed earlier.
+      await me.main(async () => { require('electron').BrowserWindow.fromWebContents(await page).showInactive(); });
+
+      // So each picture has to show a mark that the page puts in its corner, in a
+      // new color, once everything else is in place: an older one doesn't have it.
+      const take = async (name, color) => {
+        const mark = await me.page((color) => {
+          const mark = $('#testMark') || document.body.appendChild(el('div'));
+          mark.id = 'testMark';
+          mark.style.cssText = `position: fixed; top: 0; right: 0; width: 24px; height: 24px; z-index: 2147483647; pointer-events: none; background: rgb(${color})`;
+          const box = mark.getBoundingClientRect();
+          return { x: box.x + 12, y: box.y + 12, page: innerWidth };
+        }, [color]);
+        await until(`a picture of "${name}" that isn't an old one`, () => me.main(async (name, [r, g, b], mark) => {
+          const image = await (await page).capturePage();
+          const pixels = image.toBitmap(); // blue, green, red, alpha
+          if (!pixels.length) return false;
+          const size = image.getSize();
+          const line = Math.round(size.width * Math.sqrt(pixels.length / 4 / (size.width * size.height)));
+          const scale = line / mark.page; // the picture's pixels per pixel of the page
+          const at = (Math.floor(mark.y * scale) * line + Math.floor(mark.x * scale)) * 4;
+          // (The monitor's color profile may change them a little.)
+          if ([b, g, r].some((value, i) => Math.abs(pixels[at + i] - value) > 80)) return false;
+          (globalThis.shots ||= {})[name] = { image, pixels, line, scale };
+          return true;
+        }, [name, color, mark]), 5000);
+      };
+      // How much of that part of the page looks different in two pictures, 0 to 1.
+      const difference = (one, other, box) => me.main((one, other, { x, y, width, height }) => {
+        const a = globalThis.shots[one], b = globalThis.shots[other];
+        if (a.line !== b.line || a.pixels.length !== b.pixels.length) throw new Error('the window changed size');
+        let all = 0, different = 0;
+        for (let row = Math.ceil(y * a.scale); row < Math.floor((y + height) * a.scale); row++) {
+          for (let col = Math.ceil(x * a.scale); col < Math.floor((x + width) * a.scale); col++) {
+            const at = (row * a.line + col) * 4;
+            all++;
+            if ([0, 1, 2].some((i) => Math.abs(a.pixels[at + i] - b.pixels[at + i]) > 24)) different++;
+          }
+        }
+        return all ? different / all : 0;
+      }, [one, other, box]);
+
+      // Shows the setting in that language. What's wrong with what the page shows,
+      // what is cut off, and where the row is.
+      const open = (...what) => me.page(async (lang, title, choice) => {
+        setLanguage(lang);
+        const menu = $('#settingsMenu'), row = $('#captureRow'), select = $('#captureSelect');
+        row.scrollIntoView({ block: 'nearest' });
+        await Promise.all(menu.getAnimations().map((a) => a.finished)); // it fades in
+        const wrong = [], cut = [];
+        const check = (ok, what) => { if (!ok) wrong.push(what); };
+        const [name, text] = [row.querySelector('b'), row.querySelector('small')];
+        check(!menu.classList.contains('hidden') && !$('#page-sharing').classList.contains('hidden'), 'Settings → Sharing is not open');
+        check(document.documentElement.lang.startsWith(lang), `the page is in ${document.documentElement.lang}`);
+        check(name.textContent === title, `the title is "${name.textContent}"`);
+        check(select.selectedOptions[0].text === choice, `the choice is "${select.selectedOptions[0].text}"`);
+        const box = row.getBoundingClientRect(), around = menu.getBoundingClientRect();
+        check(box.height > 0 && box.top >= Math.max(0, $('#settingsMenu .menu-tabs').getBoundingClientRect().bottom) && box.bottom <= Math.min(innerHeight, around.bottom)
+          && box.left >= Math.max(0, around.left) && box.right <= Math.min(innerWidth, around.right), 'the row is not all in sight');
+        for (const part of [name, text, select]) {
+          const r = part.getBoundingClientRect();
+          check(row.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)), `something covers the ${part.tagName}`);
+        }
+
+        for (const part of [row, name, text]) {
+          if (part.scrollWidth > part.clientWidth + 1 || part.scrollHeight > part.clientHeight + 1) cut.push(part.tagName);
+        }
+        // A select doesn't tell, so measure its texts.
+        const style = getComputedStyle(select), pen = document.createElement('canvas').getContext('2d');
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const free = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 20; // less its arrow
+        for (const o of select.options) if (pen.measureText(o.text).width > free) cut.push(`"${o.text}"`);
+        return { wrong, cut, box: { x: box.x, y: box.y, width: box.width, height: box.height } };
+      }, what);
+
+      await take('before', [255, 0, 255]);
+      await me.page(() => { openSettings(); showSettingsTab('sharing'); });
+      const cutOff = [];
+      let last = 'before';
+      for (const [lang, color, ...words] of [
+        ['en', [0, 255, 255], 'Window capture', 'Automatic capture'],
+        ['pt', [255, 255, 0], 'Captura de janelas', 'Captura automática'],
+      ]) {
+        const { wrong, cut, box } = await open(lang, ...words);
+        assert.ok(!wrong.length, `${lang}: not what should be pictured: ${wrong.join('; ')}`);
+        await take(lang, color);
+        for (const other of new Set(['before', last])) {
+          const part = await difference(lang, other, box);
+          assert.ok(part > 0.01, `the setting looks the same in "${lang}" and "${other}" (${(part * 100).toFixed(2)}% differs)`);
+        }
+        last = lang;
+        const file = fileOf(lang);
+        await me.main((lang, file) => { require('node:fs').writeFileSync(file, globalThis.shots[lang].image.toPNG()); }, [lang, file]);
+        t.notes.push(file);
+        if (cut.length) cutOff.push(`${lang}: ${cut.join(', ')}`);
+      }
+      assert.ok(!cutOff.length, `cut off: ${cutOff.join('; ')} (the pictures are in ${PICTURES})`);
+      t.notes.push('nothing cut off');
+    },
   };
 
   if (require.main !== module) {
@@ -831,12 +1160,14 @@ function main() {
   }
 
   (async () => {
+    // (empty: an unset variable. Without this, all the scenarios would run.)
+    if (PICTURES !== null && !PICTURES) throw new Error('usage: node test/app/room.js --pictures <folder>');
     const unknown = names.find((n) => !Object.hasOwn(scenarios, n));
     if (unknown) throw new Error(`no scenario "${unknown}". There are: ${Object.keys(scenarios).join(', ')}`);
     if (process.platform !== 'win32') throw new Error('needs Windows');
     if (!electron) throw new Error('no Electron here: run npm install, or set ELECTRON_EXE');
     let failed = 0;
-    for (const name of names.length ? names : Object.keys(scenarios).filter((n) => n !== 'screen')) if (!(await run(name))) failed++;
+    for (const name of names.length ? names : Object.keys(scenarios).filter((n) => n !== 'screen' && n !== 'pictures')) if (!(await run(name))) failed++;
     process.exitCode = failed ? 1 : 0;
   })().catch((e) => { console.error(e.message); process.exitCode = 1; });
 }

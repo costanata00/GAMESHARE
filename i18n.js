@@ -205,6 +205,13 @@ const PT = {
     'O máximo que cada amigo recebe de você. Mais alta deixa jogos rápidos mais nítidos, mas usa mais upload. Abaixe se travar para os amigos.',
   'Automatic ({n} Mbps)': 'Automática ({n} Mbps)',
   'Bitrate updated': 'Taxa de bits atualizada',
+  'Window capture': 'Captura de janelas',
+  'Automatic is smoother at 60 fps. On Windows 10, Windows draws a thin yellow outline around the window you share; only you see it. Pick Compatible if a window looks wrong to friends.':
+    'Automática é mais fluida em 60 fps. No Windows 10, o Windows desenha um contorno amarelo fino na janela compartilhada; só você vê. Escolha Compatível se uma janela aparecer errada para os amigos.',
+  'Automatic capture': 'Captura automática',
+  'Compatible capture': 'Captura compatível',
+  'Automatic capture comes back when you reopen GameShare.': 'A captura automática volta quando você reabrir o GameShare.',
+  'Applies from your next share.': 'Vale a partir do seu próximo compartilhamento.',
   'Sharing mode': 'Modo de compartilhamento',
   'Game': 'Jogo',
   'Video': 'Vídeo',
@@ -313,6 +320,8 @@ const PT = {
   'video': 'vídeo',
   'Video mode': 'Modo Vídeo',
   'Game mode': 'Modo Jogo',
+  'native capture': 'captura nativa',
+  'compatible capture': 'captura compatível',
   'aims for {n} ms': 'meta de {n} ms',
   'sound {n} kbps': 'som {n} kbps',
   'sound in sync': 'som em sincronia',
@@ -325,6 +334,9 @@ const PT = {
   'Your shared window looks black': 'A janela que você está compartilhando parece preta',
   'Streaming sites like Netflix, Prime Video and Disney+ protect their video, so a screen capture gets a black picture. What usually brings it back: in that browser’s settings, turn off “Use graphics acceleration when available” (hardware acceleration) and restart the browser. GameShare doesn’t get around the protection: if it stays black, that site can’t be shared.':
     'Sites de streaming como Netflix, Prime Video e Disney+ protegem o vídeo, então a captura de tela recebe uma imagem preta. O que costuma resolver: nas configurações desse navegador, desative “Usar aceleração gráfica quando disponível” (aceleração de hardware) e reinicie o navegador. O GameShare não contorna a proteção: se continuar preto, esse site não pode ser compartilhado.',
+  'Your graphics card is at its limit': 'Sua placa de vídeo está no limite',
+  'Friends may see a choppy picture and your game may slow down. Share at 30 fps, or limit your game’s frame rate.':
+    'Os amigos podem ver a imagem engasgando, e seu jogo pode ficar mais lento. Compartilhe em 30 fps ou limite o fps do jogo.',
   'Nobody is watching yet': 'Ninguém está assistindo ainda',
 
   // ---- share picker
@@ -349,7 +361,7 @@ const PT = {
     'Não foi possível capturar isso. No Mac, permita o GameShare em Ajustes do Sistema › Privacidade › Gravação de Tela.',
   'Window capture set to compatible': 'Captura de janelas em modo compatível',
   'The new capture made the graphics driver restart twice. You can turn it back on in Settings → Sharing.':
-    'A captura nova fez o driver de vídeo reiniciar duas vezes. Você pode ligá-la de novo em Configurações → Compartilhamento.',
+    'A captura nova fez o driver de vídeo reiniciar duas vezes. Você pode ligá-la de novo em Ajustes → Compartilhamento.',
   'Sharing without sound: {why}.': 'Compartilhando sem som: {why}.',
   'it only works on Windows': 'só funciona no Windows',
   'it needs Windows 10 version 2004 or newer': 'precisa do Windows 10 versão 2004 ou mais novo',

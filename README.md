@@ -37,7 +37,7 @@ Everyone in a room should use the same version. GameShare tells you when a new o
 
 **Settings** (bottom of the panel) has four pages and reopens on the one you used last:
 - **Voice:** your microphone (with a level meter: talk to test it), your speakers or headset, *Remove background noise*, *Headphones mode* and *Lower streams while friends talk*.
-- **Sharing:** share quality (also in the share picker), **Bitrate** and the room size (host only; also on the room card). (Game or Video mode is picked in the share picker.)
+- **Sharing:** share quality (also in the share picker), **Bitrate**, **Window capture** (Windows) and the room size (host only; also on the room card). (Game or Video mode is picked in the share picker.)
 - **Shortcuts:** change the keys for mute, mute voices, collapsing the panel and cinema mode (click one, press the new keys), whether they work while a game has focus, and **Push-to-talk**.
 - **App:** language, the in-game overlay and its corner, sound effects, *Keep running when I close the window*, updates, and **Copy report** for troubleshooting.
 
@@ -58,6 +58,9 @@ Everyone in a room should use the same version. GameShare tells you when a new o
 - **A shared screen that gets stuck small fixes itself.** After a moment of congestion or a busy PC, WebRTC sometimes shrinks a share (to 180p, say) and never grows it back, even once the connection is fine; closing and reopening the screen used to be the only fix. Now the sharer's app notices within about 20 seconds when a friend gets far less than they asked for on a healthy connection, and first nudges its encoder back up, with no interruption. If it shrinks again, it reopens the share for that friend (a second or two of *Reconnecting…*). It leaves things alone when the connection really is congested or the picture is simply too busy for the bitrate, and stops trying for 10 minutes if a fix doesn't hold. Works in both Game and Video mode; it needs the **sharer** on this version. What it did shows up under *Recent events* in **Copy report**.
 - **Bitrate** (Settings → Sharing) is the most each friend can get from your screen. *Automatic* uses the quality's own (shown next to it; 1.5× in Video mode); pick 3 to 20 Mbps to override it, for example a higher one if fast games look blocky or drop frames and your upload can take it, or a lower one if friends stutter. It changes right away, even mid-share, and the total for everyone watching is still capped at twice that.
 - **Share quality** (Settings) affects your own share. Everyone watching you together gets at most about twice the quality's bitrate (about 9 Mbps at 1080p 30 fps, 16 Mbps at 60 fps), split between them, so a big room can't flood your upload. Drop to 720p if your upload is slow.
+- **Window capture** (Windows, Settings → Sharing) is how GameShare films the window you share. *Automatic capture* is smoother at 60 fps and needs Windows 10 version 1903 or newer; if it can't be used, GameShare switches to the other one by itself. Pick *Compatible capture* if a window looks wrong to your friends. A change counts from your next share on.
+  - **A thin yellow outline on Windows 10:** Windows draws it around the window while you share with *Automatic capture*. Only you see it, your friends don't. Windows 11 doesn't show it.
+  - ***Your graphics card is at its limit*:** GameShare tells you once per share if your graphics card can't keep up at 60 fps. Share at 30 fps, or limit your game's frame rate.
 - **Sharing sound (Windows 10 version 2004 or newer, and Windows 11):** tick the sound box in the share picker.
   - Sharing a **window** sends only that app's sound (the game, or the browser tab's video). Your call, Discord, music and everything else stay out.
   - Sharing a **whole screen** sends all computer sound *except* GameShare, so friends never hear their own voices back.
@@ -90,7 +93,7 @@ For the people watching:
 
 **Friends on an older GameShare** can still watch a Video share. On 1.6 they get the steadier picture (their old 1.5 s cushion), the higher bitrate and the better sound; the lip-sync correction, cinema mode and lowering streams while friends talk need 1.7 on their side. They show the **Old version** tag as usual.
 
-**Checking it:** **Stats** on a friend's screen shows the mode, the buffer it has and the one it aims for, the stream sound's bitrate, and how far the sound is from the picture (*sound in sync*, or *sound 20 ms late*). On your own preview it shows the mode, the frame rate being captured, and how long the app's sound waits before it's sent. **Copy report** has the same numbers.
+**Checking it:** **Stats** on a friend's screen shows the mode, the buffer it has and the one it aims for, the stream sound's bitrate, and how far the sound is from the picture (*sound in sync*, or *sound 20 ms late*). On your own preview it shows the mode, which window capture is in use (Windows), the frame rate being captured, and how long the app's sound waits before it's sent. **Copy report** has the same numbers.
 
 ## Updates
 

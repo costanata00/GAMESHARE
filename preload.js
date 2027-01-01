@@ -11,10 +11,18 @@ const listen = (channel, cb) => {
 // Whoever gets a picture must release it: the helper has only a few to go round.
 let captureNo = 0;
 let captureFrame = null;
-sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: shared }, no) => {
-  if (captureFrame && no === captureNo) await captureFrame({ getVideoFrame: () => shared.getVideoFrame(), release: () => shared.release() });
-  else shared.release();
-});
+let noPictures = 'only available on Windows'; // why this page can't get any (null: it can)
+if (process.platform === 'win32' && process.arch === 'x64') {
+  // Still experimental in Electron. Without it the app has to work all the same:
+  // captureStart() refuses at once, and sharing goes back to getDisplayMedia.
+  try {
+    sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: shared }, no) => {
+      if (captureFrame && no === captureNo) await captureFrame({ getVideoFrame: () => shared.getVideoFrame(), release: () => shared.release() });
+      else shared.release();
+    });
+    noPictures = null;
+  } catch (e) { noPictures = `no shared textures: ${e.message}`; }
+}
 
 contextBridge.exposeInMainWorld('gameshare', {
   platform: process.platform,
@@ -60,7 +68,8 @@ contextBridge.exposeInMainWorld('gameshare', {
   // (arrives as a window 'message' event carrying the port, see below)
   onAppAudioEnded: (cb) => listen('app-audio-ended', cb),
   // Native window capture (Windows), used by window-capture.js
-  captureStart: (sourceId, opts) => ipcRenderer.invoke('capture-start', sourceId, opts, ++captureNo),
+  captureStart: async (sourceId, opts) => (noPictures ? { ok: false, error: noPictures }
+    : ipcRenderer.invoke('capture-start', sourceId, opts, ++captureNo)),
   captureQuality: (opts) => ipcRenderer.send('capture-quality', opts),
   captureStop: () => { captureNo++; ipcRenderer.send('capture-stop'); },
   onCaptureEnded: (cb) => listen('capture-ended', (no, reason, detail) => { if (no === captureNo) cb(reason, detail); }),
