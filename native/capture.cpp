@@ -17,7 +17,8 @@
 //   Q <fps> <height>                              change the quality
 //
 // It exits when stdin closes (so it never outlives GameShare). Errors go to
-// stderr as one line starting with "ERROR", with exit code 1.
+// stderr as one line starting with "ERROR", with exit code 1. After C or an
+// error it waits up to 300 ms for the textures still out, then closes all handles.
 //
 // Build (Windows, Visual Studio Build Tools): npm run build:capture
 #define WIN32_LEAN_AND_MEAN
@@ -55,8 +56,11 @@ using winrt::Windows::Graphics::SizeInt32;
 static const int kTextures = 8;
 static const int kPoolFrames = 4;                    // one of them stays with us, for repeating
 static const UINT kSmallest = 16;                    // ignore windows collapsed to less than this
-static const long long kRepeatAfter = 500'000;       // us without a new picture
+static const long long kRepeatAfter = 450'000;       // us without a new picture: 2 a second, as waits run long
 static const long long kRingInterval = 250'000;      // us between two sets of textures
+static const size_t kRetiredRings = 2;               // old sets GameShare may still hold when a new one starts
+static const long long kClosing = 200'000;           // us a window may take to be gone once Windows says it closed
+static const long long kFarewell = 300'000;          // us GameShare gets to hand textures back before we leave
 static const long long kEarly = 1000;                // us a picture may come ahead of its turn
 static const DWORD kExitDeadline = 700;              // ms to clean up once GameShare is gone
 
@@ -137,28 +141,29 @@ static DWORD WINAPI readStdin(LPVOID) {
 
 // ---- pictures
 
-struct Picture {
-  wgc::Direct3D11CaptureFrame frame{nullptr};  // holding it keeps Windows from reusing the texture
-  com_ptr<ID3D11Texture2D> texture;
-  SizeInt32 content{};  // the part of the texture that has the window
-  RECT crop{};          // the part of that we show
-  long long time = 0;
-};
-
 struct Layout {
-  SizeInt32 content{};
+  SizeInt32 content{};         // the part of the captured texture that has the window
   UINT width = 0, height = 0;  // of the textures we hand out
   bool operator==(const Layout &o) const {
     return content == o.content && width == o.width && height == o.height;
   }
+  bool tooSmall() const { return std::min(width, height) < kSmallest; }
 };
 
 // Fits 16:9 at maxHeight. NV12 needs even sizes.
-static Layout layoutFor(const Picture &picture, int maxHeight) {
-  double w = picture.crop.right - picture.crop.left, h = picture.crop.bottom - picture.crop.top;
+static Layout layoutFor(SizeInt32 content, const RECT &crop, int maxHeight) {
+  double w = crop.right - crop.left, h = crop.bottom - crop.top;
   double scale = std::min({1.0, maxHeight * 16 / 9.0 / w, maxHeight / h});
-  return {picture.content, (UINT)(w * scale + .5) & ~1u, (UINT)(h * scale + .5) & ~1u};
+  return {content, (UINT)(w * scale + .5) & ~1u, (UINT)(h * scale + .5) & ~1u};
 }
+
+struct Picture {
+  wgc::Direct3D11CaptureFrame frame{nullptr};  // holding it keeps Windows from reusing the texture
+  com_ptr<ID3D11Texture2D> texture;
+  RECT crop{};    // the part of the content we show
+  Layout layout;  // how it goes out; never too small
+  long long time = 0;
+};
 
 struct Graphics {
   com_ptr<ID3D11Device> device;
@@ -310,7 +315,9 @@ static bool validQuality(int fps, int height) { return fps >= 1 && fps <= 240 &&
 
 class Capture {
  public:
-  explicit Capture(const Options &options) : window(options.window), fps(options.fps), maxHeight(options.height) {
+  explicit Capture(const Options &options)
+      : window(options.window), windowThread(GetWindowThreadProcessId(window, nullptr)), fps(options.fps),
+        maxHeight(options.height) {
     app.attach(OpenProcess(PROCESS_DUP_HANDLE, FALSE, options.app));
     checkWin32((bool)app, "GameShare's process not found");
     openGraphics(options);
@@ -318,21 +325,13 @@ class Capture {
   }
 
   void run() {
-    session.StartCapture();
-    for (long long wakeAt = 0;;) {
-      long long ms = std::clamp((wakeAt - now()) / 1000 + 1, 1LL, kRepeatAfter / 1000);
-      WaitForSingleObject(inbox.wake, (DWORD)ms);
-      if (inbox.stdinClosed) return;
-      // Asking too: Windows says nothing if the window was gone before we listened.
-      if (inbox.windowClosed || !IsWindow(window)) {
-        say("C");
-        return;
-      }
-      for (const std::string &line : inbox.take()) obey(line);
-      announceConverted();
-      bool fresh = takeNewest();
-      wakeAt = deliver(fresh);
+    try {
+      captureUntilClosed();
+    } catch (...) {
+      awaitTextures();
+      throw;
     }
+    awaitTextures();
   }
 
  private:
@@ -343,6 +342,7 @@ class Capture {
   };
 
   HWND window;
+  DWORD windowThread;  // see sameWindow
   int fps, maxHeight;
   winrt::handle app;
   Graphics graphics;
@@ -368,7 +368,7 @@ class Capture {
 
   void openGraphics(const Options &options) {
     com_ptr<IDXGIAdapter1> adapter;
-    if (options.vendor || options.device) {
+    if (options.vendor) {
       com_ptr<IDXGIFactory1> factory;
       check(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())), "CreateDXGIFactory1");
       for (UINT i = 0;; i++) {
@@ -435,6 +435,49 @@ class Capture {
     }
   }
 
+  void captureUntilClosed() {
+    session.StartCapture();
+    for (long long wakeAt = 0;;) {
+      long long ms = std::clamp((wakeAt - now()) / 1000 + 1, 1LL, kRepeatAfter / 1000);
+      WaitForSingleObject(inbox.wake, (DWORD)ms);
+      if (inbox.stdinClosed) return;
+      // C ends the share for everyone, while an error only makes GameShare capture
+      // some other way. So it takes more than Windows' word that the window closed.
+      const bool closed = inbox.windowClosed;
+      if (closed) {
+        for (long long deadline = now() + kClosing; sameWindow() && now() < deadline;) Sleep(10);
+      }
+      // Asked every time: Windows says nothing if the window was gone before we listened.
+      if (closed ? !sameWindow() : !IsWindow(window)) {
+        say("C");
+        return;
+      }
+      if (closed) throw std::runtime_error("Windows ended the capture of a window that is still there");
+      for (const std::string &line : inbox.take()) obey(line);
+      announceConverted();
+      bool fresh = takeNewest();
+      wakeAt = deliver(fresh);
+    }
+  }
+
+  // Windows gives the number of a closed window to a new one sooner or later. The
+  // thread that owns it tells them apart, unless that same thread opened both.
+  // Only asked once Windows says ours closed, in case an open window can change threads.
+  bool sameWindow() const { return windowThread && GetWindowThreadProcessId(window, nullptr) == windowThread; }
+
+  // Our handles in GameShare's process close when we leave. It may still have to
+  // open one for a picture we announced, and by then the number could belong to
+  // something else. It closes our stdin once it's done with us.
+  void awaitTextures() {
+    auto out = [&] {
+      return (ring && ring->has(Ring::State::WithApp)) || !retired.empty();
+    };
+    for (long long deadline = now() + kFarewell; !inbox.stdinClosed && out() && now() < deadline;) {
+      WaitForSingleObject(inbox.wake, 10);
+      for (const std::string &line : inbox.take()) obey(line);
+    }
+  }
+
   void obey(const std::string &line) {
     int a, b;
     if (sscanf_s(line.c_str(), "R %d %d", &a, &b) == 2) {
@@ -442,6 +485,10 @@ class Capture {
     } else if (sscanf_s(line.c_str(), "Q %d %d", &a, &b) == 2 && validQuality(a, b)) {
       fps = a;
       maxHeight = b;
+      if (!newest.frame) return;
+      // If the picture we have would come out too small, it goes on as it was.
+      Layout layout = layoutFor(newest.layout.content, newest.crop, maxHeight);
+      if (!layout.tooSmall()) newest.layout = layout;
     }
   }
 
@@ -492,7 +539,9 @@ class Capture {
       measureFrameLine(content);
       RECT crop{frameLine.left, frameLine.top, content.Width - frameLine.right, content.Height - frameLine.bottom};
       if (crop.right <= crop.left || crop.bottom <= crop.top) continue;
-      newest = {frame, texture, content, crop, frame.SystemRelativeTime().count() / 10};
+      Layout layout = layoutFor(content, crop, maxHeight);
+      if (layout.tooSmall()) continue;  // the last good picture goes on being repeated
+      newest = {frame, texture, crop, layout, frame.SystemRelativeTime().count() / 10};
       found = true;
     }
     return found;
@@ -520,11 +569,12 @@ class Capture {
     long long time = now();
     const long long idle = time + kRepeatAfter;
     if (!newest.frame) return idle;
-    Layout layout = layoutFor(newest, maxHeight);
-    if (std::min(layout.width, layout.height) < kSmallest) return idle;
-    if (!ring || !(ring->layout == layout)) {
+    if (!ring || !(ring->layout == newest.layout)) {
+      // Each set costs memory on the card. If GameShare falls behind, wait for it:
+      // a texture coming back wakes us.
+      if (retired.size() >= kRetiredRings) return idle;
       if (time < nextRingAt) return nextRingAt;
-      replaceRing(layout);
+      replaceRing(newest.layout);
       nextRingAt = time + kRingInterval;
       repeatAt = 0;  // show the new size right away, even if the window is still
     }
@@ -563,7 +613,11 @@ static bool parse(int argc, char **argv, Options &options) {
   options.app = strtoul(argv[2], nullptr, 10);
   options.fps = atoi(argv[3]);
   options.height = atoi(argv[4]);
-  if (argc == 6 && sscanf_s(argv[5], "%u:%u", &options.vendor, &options.device) != 2) return false;
+  if (argc == 6) {
+    // Strict: with the wrong card the picture can be black, with no error.
+    char extra;
+    if (sscanf_s(argv[5], "%u:%u%c", &options.vendor, &options.device, &extra, 1u) != 2 || !options.vendor) return false;
+  }
   return validQuality(options.fps, options.height);
 }
 

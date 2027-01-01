@@ -1,8 +1,10 @@
 // A window to capture in tests, titled gs-capture-probe. Run it with Electron:
 //
-//   electron probe.js [<width> <height>]
+//   electron probe.js [<width> <height>] [framed]
 //
-// Sizes are the visible picture in physical pixels (default 1280 720). Prints
+// Sizes are the visible picture in physical pixels (default 1280 720). With
+// "framed" it's an ordinary window with a title bar, and sizes are the whole
+// window, with the invisible edge that Windows puts left, right and below. Prints
 // "HWND <n>" once the window is on screen, then takes one command per line on
 // stdin, and quits when stdin closes:
 //
@@ -12,8 +14,13 @@
 //   restore           back from minimized
 //   close             close the window and quit
 //   load <n>          graphics work per frame (starts at 0: next to nothing)
+//   code on|off       draw the time on the scene, for a program to read (see drawCode)
+//   clock             print "CLOCK <the page's performance.now()> <pictures drawn so far>"
 //   color <css>       one flat color; only a small square keeps moving, inside
 //                     the band from 1/8 to 1/4 of the height, so frames keep coming
+//
+// Also prints "MINIMIZED" and "RESTORED" when that happens to the window, whoever
+// did it: the person at the screen can bring it back in the middle of a test.
 'use strict';
 const { app, BrowserWindow, screen } = require('electron');
 const fs = require('fs');
@@ -80,7 +87,23 @@ gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 const time = gl.getUniformLocation(program, 'time');
 const work = gl.getUniformLocation(program, 'work');
 
-let load = 0, running = 0;
+let load = 0, running = 0, drawn = 0, showCode = false;
+// The time of this picture, performance.now() in whole ms, as 16 bits, highest
+// first: a row of white (1) and black (0) blocks along the top, and below it the
+// same row inverted, so that a reader can tell a clean picture from a mixed one.
+// A block is 1/20 of the width and 1/18 of the height.
+function drawCode(ms) {
+  const w = scene.width / 20, h = scene.height / 18;
+  gl.enable(gl.SCISSOR_TEST);
+  for (let i = 0; i < 32; i++) {
+    const column = i % 16, row = i < 16 ? 0 : 1;
+    const white = (ms >> (15 - column) & 1) ^ row;
+    gl.clearColor(white, white, white, 1);
+    gl.scissor(Math.round(column * w), Math.round(scene.height - (row + 1) * h), Math.ceil(w), Math.ceil(h));
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+  gl.disable(gl.SCISSOR_TEST);
+}
 function draw() {
   const now = performance.now() / 1000;
   if (flat.hidden) {
@@ -92,13 +115,14 @@ function draw() {
     gl.uniform1f(time, now);
     gl.uniform1i(work, load);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (showCode) drawCode(Math.round(now * 1000));
   } else {
     square.style.left = 5 + (now * 40) % 85 + '%';
   }
 }
 function animate(on) {
   cancelAnimationFrame(running);
-  if (on) running = requestAnimationFrame(() => { draw(); animate(true); });
+  if (on) running = requestAnimationFrame(() => { draw(); drawn++; animate(true); });
 }
 animate(true);
 addEventListener('resize', draw);
@@ -111,7 +135,7 @@ function setColor(css) {
 
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
-    show: false, frame: false, enableLargerThanScreen: true,
+    show: false, frame: process.argv.includes('framed'), enableLargerThanScreen: true,
     title: 'gs-capture-probe', webPreferences: { backgroundThrottling: false },
   });
   // Nearly all of it lies past the right edge of the desktop, so it covers only a
@@ -121,6 +145,9 @@ app.whenReady().then(async () => {
   resize(width || 1280, height || 720); // asked for above, it would be cut to fit the desktop
   await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(page));
   const inPage = (code) => win.webContents.executeJavaScript(code + ';0').catch(() => {});
+  win.on('minimize', () => console.log('MINIMIZED'));
+  win.on('restore', () => console.log('RESTORED'));
+  win.on('maximize', () => console.log('RESTORED')); // straight from the taskbar to full size
 
   const commands = {
     size: (w, h) => resize(Number(w), Number(h)),
@@ -129,6 +156,8 @@ app.whenReady().then(async () => {
     restore: () => win.showInactive(), // win.restore() would take the focus
     close: () => win.close(),
     load: (n) => inPage(`load = ${Number(n)}`),
+    code: (state) => inPage(`showCode = ${state === 'on'}`),
+    clock: () => win.webContents.executeJavaScript('performance.now() + " " + drawn').then((text) => console.log('CLOCK ' + text), () => {}),
     color: (...css) => inPage(`setColor(${JSON.stringify(css.join(' '))})`),
   };
   // Electron's process.stdin is always empty on Windows, so read the pipe itself.

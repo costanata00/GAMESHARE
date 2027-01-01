@@ -62,14 +62,22 @@ async function stop(child, exited, patience) {
   clearTimeout(stuck);
 }
 
-function startProbe() {
+function startProbe(...args) {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'gs-capture-test-'));
-  const child = spawn(electron, [PROBE, `--user-data-dir=${data}`]);
+  const child = spawn(electron, [PROBE, ...args, `--user-data-dir=${data}`]);
   child.stdin.on('error', () => {}); // it may be gone already
   child.stderr.resume();
-  const probe = { hwnd: null, gone: false, send: (line) => child.stdin.write(line + '\n') };
+  const probe = {
+    hwnd: null,
+    gone: false,
+    states: [], // MINIMIZED and RESTORED, in order: { state, at }
+    send: (line) => child.stdin.write(line + '\n'),
+  };
   const exited = new Promise((done) => child.once('exit', () => { probe.gone = true; done(); }));
-  onLines(child.stdout, (line) => { probe.hwnd = /^HWND (\d+)$/.exec(line)?.[1] || probe.hwnd; });
+  onLines(child.stdout, (line) => {
+    probe.hwnd = /^HWND (\d+)$/.exec(line)?.[1] || probe.hwnd;
+    if (line === 'MINIMIZED' || line === 'RESTORED') probe.states.push({ state: line, at: Date.now() });
+  });
   probe.stop = async () => {
     await stop(child, exited, 5000);
     fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -77,7 +85,7 @@ function startProbe() {
   return probe;
 }
 
-// All tests share one window: opening one each time disturbs whoever is at the
+// All tests but one share a window: opening one each time disturbs whoever is at the
 // screen. Each test gets it back in the same state, whatever the last one did.
 let probe = null;
 async function openWindow(width, height) {
@@ -97,6 +105,7 @@ function openHelper(t, hwnd, { fps = 60, height = 1080, card = null, giveBack = 
     rings: [],   // T: { generation, width, height, handles }
     frames: [],  // F: { generation, index, time }
     errors: '',
+    closedAt: 0, // when C came
     exitCode: null,
     exitedAt: 0,
     send: (line) => child.stdin.write(line + '\n'),
@@ -114,7 +123,7 @@ function openHelper(t, hwnd, { fps = 60, height = 1080, card = null, giveBack = 
       const [generation, index, time] = values.map(Number);
       helper.frames.push({ generation, index, time });
       if (giveBack) helper.send(`R ${generation} ${index}`);
-    }
+    } else if (kind === 'C') helper.closedAt = Date.now();
   });
   const exited = new Promise((done) => child.once('close', (code) => {
     helper.exitCode = code;
@@ -210,6 +219,28 @@ test('crops the invisible window edge', async (t) => {
   assert.match(helper.lines[0], /^T 1 400 280 /);
 });
 
+test('an ordinary window keeps its title bar and survives growing', async (t) => {
+  const framed = startProbe('401', '281', 'framed');
+  t.after(() => framed.stop());
+  await until(() => framed.hwnd, 'the framed window', 15_000);
+  const helper = openHelper(t, framed.hwnd);
+  // Without the invisible edge the window is 387x274. The grey line goes too, left,
+  // right and below: that leaves 385x273. Forgetting any side gives 386 or 274.
+  assert.equal(size(await helper.ring(1)), '384x272');
+  // Just after growing, Windows sends frames with the new part cut off, and using one
+  // is fatal. The pause matters: sooner than 250 ms after the last ring, the helper
+  // waits before it starts another, and the cut frames are gone by then.
+  for (let i = 1; i <= 3; i++) {
+    await wait(350);
+    framed.send(`size ${401 + i * 80} ${281 + i * 60}`);
+    await helper.ring(i + 1);
+  }
+  await until(() => size(helper.rings.at(-1)) === '624x452', 'the last size');
+  await helper.frameCount(helper.frames.length + 10);
+  assert.equal(helper.exitCode, null);
+  assert.doesNotMatch(helper.errors, /ERROR/);
+});
+
 test('paces frames', async (t) => {
   const { hwnd } = await openWindow(1280, 720);
   for (const [fps, least, most] of [[30, 27, 31], [60, 55, 61]]) {
@@ -234,6 +265,36 @@ test('never queues', async (t) => {
   assert.equal(helper.frames[8].index, 3);
 });
 
+test('at most 3 rings when nothing comes back', async (t) => {
+  const { hwnd, send } = await openWindow(400, 280);
+  const helper = openHelper(t, hwnd, { giveBack: false });
+  await helper.frameCount(1);
+  for (let i = 1; i <= 4; i++) {
+    send(`size ${400 + i * 20} ${280 + i * 20}`);
+    await wait(350); // time for a ring, and for frames that keep it in use
+  }
+  assert.equal(helper.rings.length, 3);
+  for (const f of helper.frames) if (f.generation < 3) helper.send(`R ${f.generation} ${f.index}`);
+  assert.equal(size(await helper.ring(4)), '480x360'); // and then straight to the last size
+});
+
+test('a picture too small to send leaves the last one going', async (t) => {
+  const { hwnd, send } = await openWindow(600, 280);
+  const helper = openHelper(t, hwnd, { height: 64 });
+  await helper.frameCount(1);
+  send('size 1280 150'); // 114x12 at this quality
+  await wait(300);
+  assert.ok(await countFrames(helper, 1.2) >= 2, 'nothing came after the window got too thin');
+  assert.equal(helper.rings.length, 1);
+  helper.send('Q 60 1080');
+  await until(() => size(helper.rings.at(-1)) === '1280x150', 'the thin window at full quality');
+  const rings = helper.rings.length; // 3 if the old picture went out once at this quality
+  helper.send('Q 60 16'); // 28x2
+  await wait(100);
+  assert.ok(await countFrames(helper, 1.2) >= 2, 'nothing came after the quality got too low');
+  assert.equal(helper.rings.length, rings);
+});
+
 // Windows may or may not send new frames for a window that doesn't change, so
 // anything from the repeat rate to the asked rate is right.
 test('a still window keeps coming', async (t) => {
@@ -248,13 +309,20 @@ test('a still window keeps coming', async (t) => {
 });
 
 test('keeps the last frame while minimized', async (t) => {
-  const { hwnd, send } = await openWindow(1280, 720);
+  const { hwnd, send, states } = await openWindow(1280, 720);
   const helper = openHelper(t, hwnd);
   await helper.frameCount(1);
+  const before = states.length;
   send('minimize');
+  const minimized = await until(() => states.slice(before).find((s) => s.state === 'MINIMIZED'), 'the window to be minimized');
   await wait(1000); // past the animation
   const count = await countFrames(helper, 4);
-  assert.ok(count >= 6 && count <= 10, `${count} frames in 4 s`);
+  // Someone at the screen can bring the window back. Then this run proves nothing,
+  // whatever the count.
+  const back = states.slice(states.indexOf(minimized)).find((s) => s.state === 'RESTORED');
+  assert.ok(!back, `this run proves nothing: something other than the test brought the window back ${back?.at - minimized.at} ms `
+    + `after it was minimized (${count} frames in 4 s). Run it again and leave the window alone`);
+  assert.ok(count >= 6 && count <= 10, `${count} frames in 4 s, and the window never said it was brought back`);
   send('restore');
   await helper.frameCount(helper.frames.length + 30); // repeats alone would take 15 s
   assertGrowing(helper.frames);
@@ -307,7 +375,9 @@ test('20 resizes leak no handles', async (t) => {
     send(`size ${400 + i * 10} ${280 + i * 10}`);
     await helper.ring(i + 1);
   }
-  await until(() => helper.frames.at(-1).generation === 21, 'a frame of the last size');
+  // Not "generation 21": a resize seen halfway may take one ring more.
+  await until(() => size(helper.rings.at(-1)) === '600x480'
+    && helper.frames.at(-1).generation === helper.rings.at(-1).generation, 'a frame of the last size');
   const grown = await ourHandleCount() - before;
   assert.ok(grown <= 8, `${grown} more handles`);
   // Distinct: a new ring may get the numbers of a closed one.
@@ -332,15 +402,20 @@ test('stdin closed', async (t) => {
 test('window closed', async (t) => {
   const { hwnd, send } = await openWindow(1280, 720);
   const helper = openHelper(t, hwnd);
+  const unreturned = openHelper(t, hwnd, { giveBack: false });
   await helper.frameCount(1);
+  await unreturned.frameCount(8);
   send('close');
-  await until(() => helper.lines.at(-1) === 'C', 'C');
-  const closedAt = Date.now();
-  await helper.exit();
-  assert.equal(helper.exitCode, 0);
-  assert.ok(helper.exitedAt - closedAt < 1000);
-  assert.equal(helper.lines.at(-1), 'C');
-  assert.doesNotMatch(helper.errors, /ERROR/);
+  for (const each of [helper, unreturned]) {
+    await each.exit();
+    assert.equal(each.exitCode, 0);
+    assert.equal(each.lines.at(-1), 'C');
+    assert.ok(each.exitedAt - each.closedAt < 1000);
+    assert.doesNotMatch(each.errors, /ERROR/);
+  }
+  // It waits 300 ms for textures that are still out before it closes their handles.
+  const waited = unreturned.exitedAt - unreturned.closedAt;
+  assert.ok(waited >= 250, `left ${waited} ms after C`);
 });
 
 test('bad window', async (t) => {
@@ -356,4 +431,10 @@ test('unknown graphics card', async (t) => {
   await helper.exit();
   assert.match(helper.errors, /^ERROR graphics card not found/m);
   assert.equal(helper.exitCode, 1);
+  for (const card of ['0:0', '4318:7171x']) {
+    const refused = openHelper(t, 0, { card });
+    await refused.exit();
+    assert.match(refused.errors, /^ERROR usage/m, card);
+    assert.equal(refused.exitCode, 1);
+  }
 });
