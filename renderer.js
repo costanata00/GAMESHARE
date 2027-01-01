@@ -104,7 +104,8 @@ const INVITE_PAGE = 'https://costanata00.github.io/GAMESHARE/join.html';
 const prefs = (() => {
   const d = { headphones: false, sounds: true, globalKeys: true, quality: '1080p30', shareSound: true, people: true, roomSize: DEFAULT_SIZE, lastSource: null, lastRoom: null,
               micId: '', outId: '', duck: false, duckTo: 40, sbVolume: 60, noiseRemoval: true, overlay: false, overlayCorner: 'top left', stats: false, shareMode: null, lang: 'auto', bitrate: 'auto', updateCheck: true, skipUpdate: null,
-              keys: null, ptt: false, pttKey: '', tray: false, settingsTab: 'voice', color: null, mutedWarn: true, friendTags: null };
+              keys: null, ptt: false, pttKey: '', tray: false, settingsTab: 'voice', color: null, mutedWarn: true, friendTags: null,
+              capture: 'auto', hwEncoder: false };
   try {
     Object.assign(d, JSON.parse(localStorage.getItem('gs-prefs') || '{}'));
     // carry over settings from older versions
@@ -118,6 +119,8 @@ const prefs = (() => {
   if (d.shareMode !== 'game' && d.shareMode !== 'video') d.shareMode = d.movie === true ? 'video' : 'game';
   delete d.movie;
   if (!BITRATES.includes(Number(d.bitrate))) d.bitrate = 'auto';
+  if (d.capture !== 'compatible') d.capture = 'auto'; // see openCapture()
+  d.hwEncoder = d.hwEncoder === true; // a hardware encoder was seen on this PC
   d.roomSize = Math.min(MAX_LIMIT, Math.max(MIN_SIZE, Number(d.roomSize) || DEFAULT_SIZE));
   d.duckTo = Math.min(80, Math.max(10, Number(d.duckTo) || 40));
   d.sbVolume = Math.min(100, Math.max(5, Number(d.sbVolume) || 60));
@@ -143,6 +146,8 @@ const state = {
   muted: false,
   screen: null,         // MediaStream I'm sharing
   shareStarting: null,  // 'picking' or 'capturing' while a share is being set up
+  capture: null,        // how: { kind: 'native' | 'compatible', why, pick }; why: what went wrong with the native one
+  gpuCrashed: false,    // the graphics process died during a native capture: no more of those until GameShare restarts
   previewHidden: false, // I closed my own preview tile (still sharing)
   deafened: false,      // I muted everyone's voice for myself
   version: '',          // this app's version, shared with friends
@@ -2022,10 +2027,38 @@ function sendScreenTo(p) {
   p.infoSig = null; // tell this viewer about the share again (see watchShare)
   const pc = call.peerConnection;
   if (pc) {
-    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'connected') retuneAll(); });
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState !== 'connected') return;
+      retuneAll();
+      setTimeout(() => checkEncoder(p, call), ENCODER_CHECK_MS);
+    });
   }
   call.on('close', () => { if (p.screenOut === call) { p.screenOut = null; p.encSig = null; retuneAll(); } });
   call.on('error', (e) => console.warn('screen out error', e));
+}
+
+// A native capture that ends up on the software encoder stays slow for the
+// whole call (see warmEncoder). If this PC is known to have a hardware one,
+// place the call again, once per viewer and share.
+const ENCODER_CHECK_MS = 4000, ENCODER_LOOKS = 5;
+async function checkEncoder(p, call, look = 1) {
+  if (p.screenOut !== call) return;
+  const s = await callStats(call, 'out');
+  if (p.screenOut !== call) return;
+  const again = (next) => setTimeout(() => checkEncoder(p, call, next), ENCODER_CHECK_MS);
+  // Not known yet (they have GameShare minimized, say): ask a few more times.
+  if (!s || s.hw == null) { if (look < ENCODER_LOOKS) again(look + 1); return; }
+  if (s.hw) {
+    if (!prefs.hwEncoder) { prefs.hwEncoder = true; savePrefs(); }
+    return;
+  }
+  if (!isNative() || !prefs.hwEncoder) return;
+  if (p.encRedone) { prefs.hwEncoder = false; savePrefs(); return; } // not any more, it seems: stop redoing calls for it
+  // No new call without the server: look again once it may be back.
+  if (!state.peer || state.peer.disconnected) { again(look); return; }
+  p.encRedone = true;
+  note(`my screen to ${p.name} got the software encoder: placing the call again`);
+  sendScreenTo(p);
 }
 
 // Encoder settings for one viewer: quality preset, scaled down to the size
@@ -2171,6 +2204,9 @@ function resetShareWatch() {
 async function watchShare() {
   if (!state.screen) return;
   const stream = state.screen;
+  // The native capture's picture changes size with the window, and a moment
+  // after the quality does; what each viewer gets is worked out from it.
+  if (isNative()) retuneAll();
   // One viewer's connection is enough: they all get the same capture.
   let src = null;
   for (const p of state.peers.values()) {
@@ -2336,6 +2372,102 @@ function retuneAll() {
 
 /* ------------------------------------------------------------ screen share */
 
+/* Two ways to capture:
+ *  - native: windows, on Windows. Our own helper (see window-capture.js), which
+ *    gets 60 fps where Chromium's capture stops at about 30;
+ *  - compatible: everything else, and whenever the native one can't start.
+ *    Chromium's own (getDisplayMedia). */
+const isNative = () => !!state.capture && state.capture.kind === 'native';
+const wantsNative = (pick) => pick.kind === 'window' && window.gameshare.platform === 'win32' && prefs.capture === 'auto' && !state.gpuCrashed;
+const nativeQuality = () => ({ fps: QUALITY[state.quality].fps, height: QUALITY[state.quality].h });
+const leftRoom = (room) => state.leaving || !state.peer || state.peer !== room;
+
+// Chromium only gives the native capture the hardware encoder if a WebRTC
+// connection is already up when its first frame arrives; otherwise the whole
+// call is encoded in software, at about 11 fps. A voice call will do. Alone in
+// the room, call myself: nobody hears it, and it lasts as long as the share.
+const WARM_MS = 1500; // it's only a head start: don't hold the share up for longer
+let warmPair = null;  // that call's two ends
+async function warmEncoder() {
+  for (const p of state.peers.values()) {
+    const pc = p.voice && p.voice.peerConnection;
+    if (pc && pc.connectionState === 'connected') return;
+  }
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+  warmPair = [a, b];
+  const connect = async () => {
+    a.onicecandidate = (e) => { if (e.candidate) b.addIceCandidate(e.candidate).catch(() => {}); };
+    b.onicecandidate = (e) => { if (e.candidate) a.addIceCandidate(e.candidate).catch(() => {}); };
+    const up = new Promise((done) => { a.onconnectionstatechange = () => { if (a.connectionState === 'connected') done(); }; });
+    a.addTrack(state.mic.getAudioTracks()[0], state.mic);
+    await a.setLocalDescription();
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription();
+    await a.setRemoteDescription(b.localDescription);
+    await up;
+  };
+  await Promise.race([connect().catch((e) => console.warn('warm up', e)), new Promise((r) => setTimeout(r, WARM_MS))]);
+}
+
+function coolEncoder() {
+  if (warmPair) for (const pc of warmPair) pc.close();
+  warmPair = null;
+}
+
+// Starts capturing what was picked and sets state.capture. Rejects with
+// 'closed' if the window is gone. When it rejects, nothing is left running.
+async function openCapture(pick) {
+  const room = state.peer;
+  const stillHere = () => { if (leftRoom(room)) throw new Error('left the room'); };
+  let why = null;
+  if (wantsNative(pick)) {
+    try {
+      await warmEncoder();
+      stillHere();
+      const asked = state.quality;
+      const track = await winCapture.start(pick.id, nativeQuality());
+      const stream = new MediaStream([track]);
+      winCapture.onLost = (reason, detail) => {
+        note(`the window capture ended: ${detail || reason}`);
+        track.stop(); // if the share is still being set up, setUpShare() sees this
+        if (state.screen === stream) stopShare();
+      };
+      stillHere();
+      if (state.quality !== asked) winCapture.quality(nativeQuality()); // changed in Settings meanwhile
+      state.capture = { kind: 'native', why: null, pick };
+      return stream;
+    } catch (e) {
+      winCapture.stop();
+      coolEncoder();
+      why = String((e && e.message) || e);
+      if (leftRoom(room) || why === 'closed') throw e;
+      note(`no native window capture (${why}): using the compatible one`);
+    }
+  }
+  await window.gameshare.chooseSource(pick.id);
+  stillHere();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+  } catch (e) {
+    // Both failed: maybe because the window was closed right after it was picked.
+    // (The list sometimes comes back empty: that says nothing.)
+    const open = why ? await window.gameshare.listSources({ thumbs: false }) : [];
+    throw open.length && !open.some((s) => s.id === pick.id) ? new Error('closed') : e;
+  }
+  const track = stream.getVideoTracks()[0];
+  if (track) await applyCaptureQuality(track);
+  state.capture = { kind: 'compatible', why, pick };
+  return stream;
+}
+
+// What openCapture() started, apart from the stream itself.
+function closeCapture() {
+  if (isNative()) winCapture.stop();
+  coolEncoder();
+  state.capture = null;
+}
+
 // One at a time: setting up takes a while (the picker, then up to 5 s for the
 // app's sound), and state.screen is only set at the end.
 async function startShare() {
@@ -2348,28 +2480,25 @@ async function startShare() {
 
 async function setUpShare(room) {
   const pick = await openPicker();
-  const left = () => state.leaving || !state.peer || state.peer !== room; // left the room meanwhile
+  const left = () => leftRoom(room); // left the room meanwhile
   if (!pick || left()) return;
   state.shareStarting = 'capturing';
   updateControls();
   await setQuality(pick.quality);
 
-  await window.gameshare.chooseSource(pick.id);
-  if (left()) return;
   let stream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    stream = await openCapture(pick);
   } catch (e) {
-    console.warn('getDisplayMedia', e);
-    toast(tr('Couldn’t capture that. On a Mac, allow GameShare under System Settings › Privacy › Screen Recording.'), 'err');
+    console.warn('capture', e);
+    if (!left() && e.message !== 'closed') toast(tr('Couldn’t capture that. On a Mac, allow GameShare under System Settings › Privacy › Screen Recording.'), 'err');
     return;
   }
 
   const track = stream.getVideoTracks()[0];
-  if (!track) { stream.getTracks().forEach((t) => t.stop()); return; }
+  if (!track) { stream.getTracks().forEach((t) => t.stop()); closeCapture(); return; }
   // Left the room, or the shared window was closed ('ended' won't fire again).
   const over = () => left() || track.readyState === 'ended';
-  await applyCaptureQuality(track);
   track.addEventListener('ended', () => { if (state.screen === stream) stopShare(); });
 
   let sound = { sound: 'none' };
@@ -2386,6 +2515,7 @@ async function setUpShare(room) {
   if (over()) {
     stopAppAudioTrack();
     stream.getTracks().forEach((t) => t.stop());
+    closeCapture();
     return;
   }
 
@@ -2412,9 +2542,10 @@ async function setQuality(q) {
   $('#qualitySelect').value = q;
   $('#pickerQuality').value = q;
   updateBitrateUi();
+  if (isNative()) winCapture.quality(nativeQuality());
   if (state.screen) {
     const track = state.screen.getVideoTracks()[0];
-    if (track) await applyCaptureQuality(track);
+    if (track && !isNative()) await applyCaptureQuality(track);
     for (const p of state.peers.values()) p.encSig = null;
     retuneAll();
     toast(tr('Quality updated'));
@@ -2438,6 +2569,7 @@ function stopShare() {
   stopAppAudioTrack();
   state.screen.getTracks().forEach((t) => t.stop());
   state.screen = null;
+  closeCapture();
   state.mode = 'game';
   resetShareWatch();
   updateBitrateUi();
@@ -2445,6 +2577,7 @@ function stopShare() {
   for (const p of state.peers.values()) {
     p.unwatched = false;
     p.stuck = null;
+    p.encRedone = false;
     const c = p.screenOut;
     p.screenOut = null;
     try { c && c.close(); } catch { /* ignore */ }
@@ -4418,6 +4551,7 @@ function leave(silent = false) {
   if (prefs.inRoom) { prefs.inRoom = false; savePrefs(); }
   window.gameshare.inRoom(false);
   if (state.screen) stopShare();
+  else winCapture.stop(); // a share being set up; setUpShare() does the rest
   if (pickerResolve) closePicker(null); // was still picking what to share
   sbStop();
   closeSounds();
