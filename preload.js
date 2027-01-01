@@ -1,10 +1,20 @@
 // Narrow bridge between the page and the main process.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, sharedTexture } = require('electron');
 
 const listen = (channel, cb) => {
   ipcRenderer.removeAllListeners(channel);
   ipcRenderer.on(channel, (_e, ...args) => cb(...args));
 };
+
+// Pictures of the captured window. Each capture has a number, so what's still
+// on its way from the last one can't end up in the next one (or after the end).
+// Whoever gets a picture must release it: the helper has only a few to go round.
+let captureNo = 0;
+let captureFrame = null;
+sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: shared }, no) => {
+  if (captureFrame && no === captureNo) await captureFrame({ getVideoFrame: () => shared.getVideoFrame(), release: () => shared.release() });
+  else shared.release();
+});
 
 contextBridge.exposeInMainWorld('gameshare', {
   platform: process.platform,
@@ -48,7 +58,13 @@ contextBridge.exposeInMainWorld('gameshare', {
   onAppAudio: (cb) => listen('app-audio-data', cb),
   // ...or, better, over a direct line the page passes on to its audio thread
   // (arrives as a window 'message' event carrying the port, see below)
-  onAppAudioEnded: (cb) => listen('app-audio-ended', cb)
+  onAppAudioEnded: (cb) => listen('app-audio-ended', cb),
+  // Native window capture (Windows), used by window-capture.js
+  captureStart: (sourceId, opts) => ipcRenderer.invoke('capture-start', sourceId, opts, ++captureNo),
+  captureQuality: (opts) => ipcRenderer.send('capture-quality', opts),
+  captureStop: () => { captureNo++; ipcRenderer.send('capture-stop'); },
+  onCaptureEnded: (cb) => listen('capture-ended', (no, reason, detail) => { if (no === captureNo) cb(reason, detail); }),
+  onCaptureFrame: (cb) => { captureFrame = cb; }
 });
 
 // The direct line for the shared app's sound: ports can't go through the

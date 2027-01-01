@@ -1,14 +1,16 @@
 // GameShare — Electron main process
 const { app, BrowserWindow, desktopCapturer, session, ipcMain, shell, systemPreferences,
-        globalShortcut, nativeTheme, screen, MessageChannelMain, Tray, Menu, nativeImage } = require('electron');
+        globalShortcut, nativeTheme, screen, MessageChannelMain, Tray, Menu, nativeImage, sharedTexture } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const os = require('os');
 const updater = require('./updater.js');
+const { helperPath, cardFinder, startCapture } = require('./capture.js');
 
 let win = null;
 let cachedSources = new Map(); // id -> DesktopCapturerSource from the last listing
+let offered = new Set();       // ids the share picker shows, from its last listing
 let chosen = null;             // { id } picked in our own picker
 
 // Dark native title bar / menus on Windows and macOS.
@@ -77,6 +79,7 @@ function createWindow() {
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.on('did-navigate', () => stopCapture()); // a reload: the page that wanted it is gone
 
   // backgroundThrottling:false keeps the page "visible" even when minimized,
   // so tell the page ourselves: it pauses incoming video it can't show.
@@ -121,6 +124,7 @@ function createWindow() {
   // in (unless it keeps crashing).
   let crashes = [];
   w.webContents.on('render-process-gone', (_e, details) => {
+    stopCapture();
     if (details.reason === 'clean-exit' || w.isDestroyed()) return;
     console.warn('GameShare page stopped:', details.reason);
     inRoom.delete(wcId);
@@ -317,8 +321,15 @@ ipcMain.handle('list-sources', async (_e, opts) => {
     fetchWindowIcons: !thumbs
   });
   for (const s of list) cachedSources.set(s.id, s);
-  return list
-    .filter((s) => s.name && s.name !== 'GameShare' && !s.name.startsWith('GameShare · '))
+  const shown = list.filter((s) => s.name && s.name !== 'GameShare' && !s.name.startsWith('GameShare · '));
+  // The first step decides what the picker shows; the second only adds the pictures.
+  if (!thumbs) {
+    offered = new Set(shown.map((s) => s.id));
+    // A window may be picked next: find out the graphics card now, since that can
+    // take a while. After the list has gone out, because it also blocks for a moment.
+    if (canCapture && !process.env.GAMESHARE_CAPTURE_HELPER) setImmediate(() => graphics.find().catch(() => {}));
+  }
+  return shown
     .map((s) => ({
       id: s.id,
       name: s.name,
@@ -623,6 +634,66 @@ ipcMain.handle('app-audio-start', (event, sourceId) => {
 
 ipcMain.handle('app-audio-stop', () => { stopAppAudio(); return true; });
 app.on('before-quit', stopAppAudio);
+
+/* ---------------------------------------------------------- window capture
+ * Shared windows on Windows: GameShareCapture.exe captures them and each
+ * picture goes to the page as a texture (see capture.js, window-capture.js).
+ * When this can't be used, the page goes back to getDisplayMedia. One at a time. */
+let capture = null; // the current one, also while it starts: { stopper, quality }
+const canCapture = process.platform === 'win32' && process.arch === 'x64';
+const graphics = cardFinder((type) => app.getGPUInfo(type));
+app.on('child-process-gone', (_e, details) => { if (details.type === 'GPU') graphics.forget(); });
+
+function stopCapture() {
+  if (capture) capture.stopper.abort();
+  capture = null;
+}
+
+function validQuality(q) {
+  return !!q && Number.isInteger(q.fps) && q.fps >= 1 && q.fps <= 240 &&
+    Number.isInteger(q.height) && q.height >= 16 && q.height <= 4320;
+}
+
+// `no` is the page's number for this capture: it comes back with everything we send.
+ipcMain.handle('capture-start', async (event, sourceId, quality, no) => {
+  stopCapture();
+  // Test hook: GAMESHARE_CAPTURE_HELPER=/path/to/script.js runs a stand-in helper.
+  const standIn = process.env.GAMESHARE_CAPTURE_HELPER;
+  if (!standIn && !canCapture) return { ok: false, error: 'only available on Windows' };
+  const m = /^window:(\d+):/.exec(String(sourceId));
+  if (!m || !offered.has(sourceId)) return { ok: false, error: 'not a window from the list' };
+  if (!validQuality(quality)) return { ok: false, error: 'bad quality' };
+  const page = event.sender;
+  const mine = capture = { stopper: new AbortController(), quality() {} };
+  let started;
+  try {
+    const gpu = standIn ? null : await graphics.find(); // the page gives up after 3 s, whatever happens here
+    const exe = standIn || helperPath({
+      appDir: __dirname, dataDir: app.getPath('userData'), usingUpdate: !!(global.gsBoot && global.gsBoot.usingUpdate)
+    });
+    started = await startCapture({
+      exe, hwnd: m[1], pid: process.pid, fps: quality.fps, height: quality.height, gpu, sharedTexture,
+      signal: mine.stopper.signal,
+      deliver: (imported) => sharedTexture.sendSharedTexture({ frame: page.mainFrame, importedSharedTexture: imported }, no),
+      onEnd(reason, detail) {
+        if (capture !== mine) return;
+        capture = null;
+        if (!page.isDestroyed()) page.send('capture-ended', no, reason, detail);
+      }
+    });
+  } catch (e) { started = { ok: false, error: e.message }; }
+  if (!started.ok) {
+    if (capture === mine) capture = null;
+    return started;
+  }
+  mine.quality = started.quality;
+  return { ok: true, width: started.width, height: started.height };
+});
+ipcMain.on('capture-quality', (_e, q) => {
+  if (capture && validQuality(q)) capture.quality(q.fps, q.height);
+});
+ipcMain.on('capture-stop', stopCapture);
+app.on('before-quit', stopCapture);
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
