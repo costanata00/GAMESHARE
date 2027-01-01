@@ -1,9 +1,9 @@
 // GameShare — in-app updates (main process).
 //
-// Updates only replace GameShare's own code (JS/HTML/CSS, a few MB), never
-// Electron. Each GitHub release carries:
+// Updates only replace GameShare's own code (JS/HTML/CSS) and its window capture
+// helper, a few MB, never Electron. Each GitHub release carries:
 //   update.json                 { manifest: "<json>", sig: "<ed25519 base64>" }
-//   gameshare-app-<version>.asar   the app's code
+//   gameshare-app-<version>.asar   the app's code and that helper
 // made by `npm run update:pack`. Nothing is downloaded unless the user
 // clicks Update; the new code starts the next time GameShare opens
 // (boot.js picks it).

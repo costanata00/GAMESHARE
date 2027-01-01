@@ -1,5 +1,5 @@
 // Builds an in-app update for the current version in package.json:
-//   dist/update/gameshare-app-<version>.asar   the app's code (no Electron, no native helpers)
+//   dist/update/gameshare-app-<version>.asar   the app's code and its window capture helper (no Electron)
 //   dist/update/update.json                    signed description of it
 // Upload both to a GitHub release of that version (mark it "latest").
 //
@@ -20,9 +20,26 @@ const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? pro
 const notes = arg('--notes') || (arg('--notes-file') ? fs.readFileSync(arg('--notes-file'), 'utf8').trim() : '');
 const keyFile = process.env.GAMESHARE_UPDATE_KEY || path.join(os.homedir(), '.gameshare', 'update-key.pem');
 
-// Never ship these in an update: the loader stays with the installer, and
-// native helpers are read from the installed copy.
-const SKIP = [/^boot\.js$/, /^bin\//];
+// Never ship these in an update: the loader stays with the installer, and the
+// sound and key helpers are read from the installed copy. The window capture
+// helper does go along: capture.js always uses the one that came with its code.
+const SKIP = [/^boot\.js$/, /^bin\/(?!win32-x64\/GameShareCapture\.exe$)/];
+
+// asar.createPackage() answers while the end of the file may still be waiting to
+// be written, and says nothing if that fails. The list of files at its start is
+// there by then, and tells how long the whole file has to be.
+async function allWritten(archive) {
+  const { header, headerSize } = asar.getRawHeader(archive);
+  const sizeOf = (entry) => (entry.files ? Object.values(entry.files).reduce((sum, e) => sum + sizeOf(e), 0) : entry.size);
+  const whole = 8 + headerSize + sizeOf(header); // the first 8 bytes hold the list's own size
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const { size } = fs.statSync(archive);
+    if (size === whole) return;
+    if (Date.now() > deadline) throw new Error(`${archive} has ${size} bytes instead of ${whole}: nothing was signed`);
+    await new Promise((done) => setTimeout(done, 50));
+  }
+}
 
 async function main() {
   if (!fs.existsSync(keyFile)) throw new Error(`no signing key at ${keyFile}: run npm run update:keygen first`);
@@ -50,6 +67,7 @@ async function main() {
   const file = `gameshare-app-${pkg.version}.asar`;
   const out = path.join(outDir, file);
   await asar.createPackage(stage, out);
+  await allWritten(out);
   fs.rmSync(stage, { recursive: true, force: true });
 
   const data = fs.readFileSync(out);

@@ -525,7 +525,7 @@ function helperCommand(mode, arg) {
     return { cmd: process.execPath, args: [process.env.GAMESHARE_AUDIO_HELPER, mode, arg],
              env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } };
   }
-  // The helper always comes from the installed copy (in-app updates carry only code).
+  // The helper always comes from the installed copy (in-app updates don't carry it).
   const base = (global.gsBoot && global.gsBoot.bundledDir) || __dirname;
   const exe = path.join(base, 'bin', 'win32-x64', 'GameShareAudio.exe')
     .replace('app.asar' + path.sep, 'app.asar.unpacked' + path.sep);
