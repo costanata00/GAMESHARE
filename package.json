@@ -8,12 +8,14 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
+    "test": "node --test \"test/capture/*.test.js\"",
     "dist": "electron-builder",
     "dist:win": "electron-builder --win",
     "dist:mac": "electron-builder --mac",
     "dist:linux": "electron-builder --linux",
     "build:keys": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareKeys.exe native/keys.cpp",
     "build:audio": "x86_64-w64-mingw32-g++ -O2 -static -municode -o bin/win32-x64/GameShareAudio.exe native/app-audio.cpp -lole32",
+    "build:capture": "node scripts/build-capture.js",
     "update:keygen": "node scripts/update-keygen.js",
     "update:pack": "node scripts/update-pack.js"
   },
