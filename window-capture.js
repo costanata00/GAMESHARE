@@ -13,9 +13,10 @@ window.winCapture = (() => {
     // Changes { fps, height } while capturing.
     quality(q) { if (run) window.gameshare.captureQuality(q); },
     stop,
-    // The capture ended by itself: 'closed' (the window) or 'failed'. After
-    // 'closed' the track has ended. After 'failed' it's left frozen on the last
-    // picture, so that it can be replaced; whoever has it stops it.
+    // The capture ended by itself: 'closed' (the window), 'failed', or 'gpu' (the
+    // graphics process died). After 'closed' the track has ended. Otherwise it's
+    // left frozen on the last picture, so that it can be replaced; whoever has it
+    // stops it.
     onLost: (_reason, _detail) => {},
     // Pictures shown, pictures dropped because the page was behind, and when
     // the last one came (performance.now()).

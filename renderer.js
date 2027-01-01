@@ -105,7 +105,7 @@ const prefs = (() => {
   const d = { headphones: false, sounds: true, globalKeys: true, quality: '1080p30', shareSound: true, people: true, roomSize: DEFAULT_SIZE, lastSource: null, lastRoom: null,
               micId: '', outId: '', duck: false, duckTo: 40, sbVolume: 60, noiseRemoval: true, overlay: false, overlayCorner: 'top left', stats: false, shareMode: null, lang: 'auto', bitrate: 'auto', updateCheck: true, skipUpdate: null,
               keys: null, ptt: false, pttKey: '', tray: false, settingsTab: 'voice', color: null, mutedWarn: true, friendTags: null,
-              capture: 'auto', hwEncoder: false };
+              capture: 'auto', captureCrashes: 0, hwEncoder: false };
   try {
     Object.assign(d, JSON.parse(localStorage.getItem('gs-prefs') || '{}'));
     // carry over settings from older versions
@@ -120,6 +120,7 @@ const prefs = (() => {
   delete d.movie;
   if (!BITRATES.includes(Number(d.bitrate))) d.bitrate = 'auto';
   if (d.capture !== 'compatible') d.capture = 'auto'; // see openCapture()
+  d.captureCrashes = Number(d.captureCrashes) || 0; // see blameCapture()
   d.hwEncoder = d.hwEncoder === true; // a hardware encoder was seen on this PC
   d.roomSize = Math.min(MAX_LIMIT, Math.max(MIN_SIZE, Number(d.roomSize) || DEFAULT_SIZE));
   d.duckTo = Math.min(80, Math.max(10, Number(d.duckTo) || 40));
@@ -146,8 +147,10 @@ const state = {
   muted: false,
   screen: null,         // MediaStream I'm sharing
   shareStarting: null,  // 'picking' or 'capturing' while a share is being set up
-  capture: null,        // how: { kind: 'native' | 'compatible', why, pick }; why: what went wrong with the native one
-  gpuCrashed: false,    // the graphics process died during a native capture: no more of those until GameShare restarts
+  capture: null,        // how: { kind: 'native' | 'compatible', why, pick, stream }; why: what went wrong with the native one
+  // the graphics process died during a native capture: no more of those until
+  // GameShare restarts (this outlives a reload of the page, but not the app)
+  gpuCrashed: sessionStorage.getItem('gs-gpu-crashed') === '1',
   previewHidden: false, // I closed my own preview tile (still sharing)
   deafened: false,      // I muted everyone's voice for myself
   version: '',          // this app's version, shared with friends
@@ -2195,8 +2198,12 @@ async function nudgeEncoder(pc, p) {
 const share = { srcFps: null, lastSrc: null, still: false, probe: null, canvas: null, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0 };
 const STILL_BELOW_KBPS = 150, MOVING_ABOVE_KBPS = 400;
 
-function resetShareWatch() {
+function dropProbe() {
   if (share.probe) { share.probe.srcObject = null; share.probe = null; }
+}
+
+function resetShareWatch() {
+  dropProbe();
   Object.assign(share, { srcFps: null, lastSrc: null, still: false, blackFor: 0, blackAt: 0, hinted: false, loudAt: 0 });
   closeNotice('drm');
 }
@@ -2205,8 +2212,9 @@ async function watchShare() {
   if (!state.screen) return;
   const stream = state.screen;
   // The native capture's picture changes size with the window, and a moment
-  // after the quality does; what each viewer gets is worked out from it.
-  if (isNative()) retuneAll();
+  // after the quality does; what each viewer gets is worked out from it. And one
+  // that took its place may not have known its size yet (see swapCapture).
+  if (isNative() || state.capture.why) retuneAll();
   // One viewer's connection is enough: they all get the same capture.
   let src = null;
   for (const p of state.peers.values()) {
@@ -2284,7 +2292,7 @@ function checkBlackShare() {
     share.probe = v;
     return; // first picture by the next check
   }
-  if (mine && share.probe) { share.probe.srcObject = null; share.probe = null; }
+  if (mine) dropProbe();
   const f = blackFraction(mine ? mine.video : share.probe);
   const now = performance.now();
   const hasSound = state.screen.getAudioTracks().length > 0;
@@ -2375,8 +2383,8 @@ function retuneAll() {
 /* Two ways to capture:
  *  - native: windows, on Windows. Our own helper (see window-capture.js), which
  *    gets 60 fps where Chromium's capture stops at about 30;
- *  - compatible: everything else, and whenever the native one can't start.
- *    Chromium's own (getDisplayMedia). */
+ *  - compatible: everything else, and whenever the native one can't start, or
+ *    fails halfway. Chromium's own (getDisplayMedia). */
 const isNative = () => !!state.capture && state.capture.kind === 'native';
 const wantsNative = (pick) => pick.kind === 'window' && window.gameshare.platform === 'win32' && prefs.capture === 'auto' && !state.gpuCrashed;
 const nativeQuality = () => ({ fps: QUALITY[state.quality].fps, height: QUALITY[state.quality].h });
@@ -2414,11 +2422,35 @@ function coolEncoder() {
   warmPair = null;
 }
 
+// The graphics process died. If the native capture was on, or had just failed
+// (the same trouble can stop it first), it takes the blame: it stays off until
+// GameShare restarts and, the second time, for good (see prefs.capture).
+const GPU_LATE_MS = 15000; // a graphics process that hangs is only ended after some 10 s
+let nativeFailedAt = -Infinity;
+function blameCapture() {
+  if (state.gpuCrashed || performance.now() - nativeFailedAt > GPU_LATE_MS) return;
+  state.gpuCrashed = true;
+  sessionStorage.setItem('gs-gpu-crashed', '1');
+  prefs.captureCrashes++;
+  if (prefs.captureCrashes >= 2) {
+    prefs.capture = 'compatible';
+    showNotice('capture', tr('Window capture set to compatible'),
+      tr('The new capture made the graphics driver restart twice. You can turn it back on in Settings → Sharing.'));
+  }
+  savePrefs();
+}
+
+// How the helper's errors end when Windows took the graphics card away: device
+// removed, hung, reset, or an internal error of the driver.
+const CARD_LOST = /\(0x887a00(05|06|07|20)\)/i;
+
 // Starts capturing what was picked and sets state.capture. Rejects with
 // 'closed' if the window is gone. When it rejects, nothing is left running.
 async function openCapture(pick) {
   const room = state.peer;
   const stillHere = () => { if (leftRoom(room)) throw new Error('left the room'); };
+  await captureSwap; // the last share may have been stopped in the middle of one: one capture at a time
+  stillHere();
   let why = null;
   if (wantsNative(pick)) {
     try {
@@ -2429,12 +2461,15 @@ async function openCapture(pick) {
       const stream = new MediaStream([track]);
       winCapture.onLost = (reason, detail) => {
         note(`the window capture ended: ${detail || reason}`);
-        track.stop(); // if the share is still being set up, setUpShare() sees this
-        if (state.screen === stream) stopShare();
+        if (reason !== 'closed') {
+          nativeFailedAt = performance.now();
+          // (later shares wait for it, so it must never reject)
+          captureSwap = swapCapture(detail || reason).catch((e) => { console.warn('swap', e); return false; });
+        } else if (state.screen === stream) stopShare(); // (still being set up: setUpShare() sees that the track ended)
       };
       stillHere();
       if (state.quality !== asked) winCapture.quality(nativeQuality()); // changed in Settings meanwhile
-      state.capture = { kind: 'native', why: null, pick };
+      state.capture = { kind: 'native', why: null, pick, stream };
       return stream;
     } catch (e) {
       winCapture.stop();
@@ -2442,23 +2477,117 @@ async function openCapture(pick) {
       why = String((e && e.message) || e);
       if (leftRoom(room) || why === 'closed') throw e;
       note(`no native window capture (${why}): using the compatible one`);
+      if (CARD_LOST.test(why)) why = 'gpu'; // the helper was the first to tell
+      // Other reasons mostly mean that it never ran (no helper, say).
+      if (why === 'gpu' || why === 'timed out') nativeFailedAt = performance.now();
     }
   }
+  if (why === 'gpu') { await gpuBack(); stillHere(); }
+  const stream = await openCompatible(pick, why, stillHere);
+  state.capture = { kind: 'compatible', why, pick, stream };
+  return stream;
+}
+
+// Time for the graphics to come back after a crash. Chromium starts a new
+// graphics process by itself.
+const GPU_BACK_MS = 1000;
+const gpuBack = () => new Promise((r) => setTimeout(r, GPU_BACK_MS));
+
+// Today's way. `why`: what went wrong with the native capture, if it was tried.
+// `stillHere` throws once the capture isn't wanted any more.
+async function openCompatible(pick, why, stillHere) {
+  // Both failed: maybe because the window was closed right after it was picked.
+  // (The list sometimes comes back empty: that says nothing.)
+  const orClosed = async (e) => {
+    const open = await window.gameshare.listSources({ thumbs: false });
+    return open.length && !open.some((s) => s.id === pick.id) ? new Error('closed') : e;
+  };
   await window.gameshare.chooseSource(pick.id);
   stillHere();
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-  } catch (e) {
-    // Both failed: maybe because the window was closed right after it was picked.
-    // (The list sometimes comes back empty: that says nothing.)
-    const open = why ? await window.gameshare.listSources({ thumbs: false }) : [];
-    throw open.length && !open.some((s) => s.id === pick.id) ? new Error('closed') : e;
-  }
+  } catch (e) { throw why ? await orClosed(e) : e; }
   const track = stream.getVideoTracks()[0];
-  if (track) await applyCaptureQuality(track);
-  state.capture = { kind: 'compatible', why, pick };
+  // Again if it's changed in Settings meanwhile.
+  for (let asked = null; track && asked !== state.quality;) {
+    asked = state.quality;
+    await applyCaptureQuality(track);
+  }
+  if (why && (!track || track.readyState === 'ended')) throw await orClosed(new Error('no picture'));
   return stream;
+}
+
+// The native capture failed in the middle of a share, or while one was being set
+// up: today's capture takes its place in the same stream and the same calls, so
+// friends only see the picture stand still for a moment. If that fails too, the
+// share is over. Resolves to whether it worked.
+const SWAP_MS = 10000; // the longest it may take to open
+let captureSwap = null; // the latest one
+async function swapCapture(why) {
+  const mine = state.capture; // each share has its own
+  const { pick, stream } = mine;
+  const room = state.peer;
+  const wanted = () => state.capture === mine && !leftRoom(room);
+  const old = stream.getVideoTracks()[0]; // frozen on the last picture
+  mine.kind = 'compatible'; // from now on: nothing more goes to the native one
+  mine.why = why;
+  coolEncoder();
+
+  let track = null, opening = null, givenUp = false;
+  const stillWanted = () => { if (givenUp || !wanted()) throw new Error('not wanted any more'); };
+  try {
+    // Whatever the reason: when the graphics driver restarts, the helper may well
+    // fail before Chromium tells that its own process is gone.
+    await gpuBack();
+    stillWanted();
+    opening = openCompatible(pick, why, stillWanted);
+    const fresh = await Promise.race([opening, new Promise((_, no) => setTimeout(() => no(new Error('timed out')), SWAP_MS))]);
+    track = fresh.getVideoTracks()[0];
+  } catch (e) {
+    givenUp = true;
+    if (opening) opening.then((s) => s.getTracks().forEach((t) => t.stop()), () => {}); // it may still arrive
+    if (!wanted()) return false;
+    console.warn('swap', e);
+    if (e.message !== 'closed') toast(tr('Couldn’t capture that. On a Mac, allow GameShare under System Settings › Privacy › Screen Recording.'), 'err');
+    old.stop(); // if the share is still being set up, setUpShare() sees this
+    if (state.screen === stream) stopShare();
+    return false;
+  }
+  if (!wanted()) { track.stop(); return false; }
+
+  // All in one go: whoever gets a call from here on gets the new track anyway.
+  stream.addTrack(track); // first, so that my preview's stream is never empty
+  stream.removeTrack(old);
+  old.stop();
+  endShareWith(track);
+  dropProbe();
+  for (const p of state.peers.values()) {
+    const call = p.screenOut;
+    const pc = call && call.peerConnection;
+    const sender = pc && pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    p.encSig = null;
+    if (sender) {
+      sender.replaceTrack(track).catch((e) => {
+        console.warn('swap replaceTrack', e);
+        if (p.screenOut !== call) return;
+        // Closed first: without the server there's no new call now, and heal()
+        // only places one where there is none.
+        p.screenOut = null;
+        try { call.close(); } catch { /* ignore */ }
+        if (!p.lost) sendScreenTo(p);
+      });
+    }
+  }
+  retuneAll();
+  note('the compatible window capture took over');
+  return true;
+}
+
+// A track that ends by itself (the shared window was closed) ends the share,
+// unless another one has taken its place.
+function endShareWith(track) {
+  track.addEventListener('ended', () => { if (state.screen && state.screen.getTracks().includes(track)) stopShare(); });
 }
 
 // What openCapture() started, apart from the stream itself.
@@ -2498,8 +2627,9 @@ async function setUpShare(room) {
   const track = stream.getVideoTracks()[0];
   if (!track) { stream.getTracks().forEach((t) => t.stop()); closeCapture(); return; }
   // Left the room, or the shared window was closed ('ended' won't fire again).
-  const over = () => left() || track.readyState === 'ended';
-  track.addEventListener('ended', () => { if (state.screen === stream) stopShare(); });
+  // (Not always the same track: see swapCapture.)
+  const over = () => left() || stream.getVideoTracks()[0].readyState === 'ended';
+  endShareWith(track);
 
   let sound = { sound: 'none' };
   if (pick.audio && !over()) {
@@ -2512,6 +2642,7 @@ async function setUpShare(room) {
       if (!over()) toast(tr('Sharing without sound: {why}.', { why: audioWhy(e.message) }), 'warn');
     }
   }
+  await captureSwap; // the native capture may have failed meanwhile
   if (over()) {
     stopAppAudioTrack();
     stream.getTracks().forEach((t) => t.stop());
@@ -4977,6 +5108,7 @@ function init() {
     if (action === 'mute') toggleMute();
     if (action === 'deafen') toggleDeafen();
   });
+  window.gameshare.onGpuGone(blameCapture);
   window.gameshare.onWindowVisible((visible) => {
     state.windowVisible = !!visible;
     clearTimeout(viewTimer);

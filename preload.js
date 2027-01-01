@@ -64,7 +64,9 @@ contextBridge.exposeInMainWorld('gameshare', {
   captureQuality: (opts) => ipcRenderer.send('capture-quality', opts),
   captureStop: () => { captureNo++; ipcRenderer.send('capture-stop'); },
   onCaptureEnded: (cb) => listen('capture-ended', (no, reason, detail) => { if (no === captureNo) cb(reason, detail); }),
-  onCaptureFrame: (cb) => { captureFrame = cb; }
+  onCaptureFrame: (cb) => { captureFrame = cb; },
+  // The graphics process died, with or without a capture going on
+  onGpuGone: (cb) => listen('gpu-gone', cb)
 });
 
 // The direct line for the shared app's sound: ports can't go through the

@@ -42,7 +42,8 @@ function runApp() {
   const { spawn } = childProcess;
   childProcess.spawn = (command, ...rest) => {
     const child = spawn(command, ...rest);
-    if (/^GameShareCapture/i.test(path.basename(command))) helpers.push(child);
+    const script = String((rest[0] || [])[0]); // of a stand-in helper
+    if (/^GameShareCapture/i.test(path.basename(command)) || path.basename(script) === 'fake-helper.js') helpers.push(child);
     return child;
   };
 
@@ -56,10 +57,11 @@ function runApp() {
   // Electron's process.stdin is always empty on Windows, so read the pipe itself.
   readline.createInterface({ input: new net.Socket({ fd: 0 }) })
     .on('line', async (line) => {
-      const { id, code } = JSON.parse(line);
+      const { id, code, here } = JSON.parse(line);
       const reply = { id };
       try {
-        reply.value = code ? await (await page).executeJavaScript(code)
+        reply.value = here ? await eval(here) // with `app` and `helpers` in reach
+          : code ? await (await page).executeJavaScript(code)
           : { started: helpers.length, running: helpers.filter((c) => c.exitCode === null && c.signalCode === null).length };
       } catch (e) { reply.error = String((e && e.message) || e); }
       console.log('GS ' + JSON.stringify(reply));
@@ -158,7 +160,7 @@ function main() {
       for (const request of waiting.values()) request.failed(new Error(`${name}'s app closed`));
       waiting.clear();
     });
-    const ask = (code, ms) => new Promise((done, failed) => {
+    const ask = (code, ms, where = 'code') => new Promise((done, failed) => {
       if (gone) { failed(new Error(`${name}'s app closed`)); return; }
       const id = ++requests;
       const late = setTimeout(() => { waiting.delete(id); failed(new Error(`${name}'s app didn't answer in ${ms} ms: ${code}`)); }, ms);
@@ -166,12 +168,14 @@ function main() {
         done: (value) => { clearTimeout(late); done(value); },
         failed: (e) => { clearTimeout(late); failed(e); },
       });
-      child.stdin.write(JSON.stringify({ id, code }) + '\n');
+      child.stdin.write(JSON.stringify({ id, [where]: code }) + '\n');
     });
     const app = {
       // Runs a function in the app's page, where GameShare's own are in reach.
       page: (fn, args = [], ms = 20_000) => ask(`(${fn})(...${JSON.stringify(args)})`, ms),
       until: (what, fn, ms) => until(`${what} (${name})`, () => app.page(fn), ms),
+      // Runs one in its main process, inside runApp() above.
+      main: (fn, args = []) => ask(`(${fn})(...${JSON.stringify(args)})`, 5000, 'here'),
       helpers: () => ask('', 5000), // the window capture's: { started, running }
     };
     await app.page((name) => {
@@ -292,6 +296,113 @@ function main() {
   async function nothingLeft(app) {
     await app.until('the share to be over', () => !state.screen && !state.shareStarting && !state.capture && !warmPair && !tiles.has('me'), 15_000);
     await until('the helper to quit', async () => (await app.helpers()).running === 0, 3000);
+  }
+
+  /* When the native capture fails */
+
+  // The next share runs this program instead of the real helper. fake-helper.js
+  // does what `plan` says.
+  const FAKE = path.join(ROOT, 'test', 'capture', 'fake-helper.js');
+  const useHelper = (app, file, plan) => app.main((file, plan) => {
+    process.env.GAMESHARE_CAPTURE_HELPER = file;
+    process.env.FAKE_CAPTURE = plan;
+  }, [file, JSON.stringify(plan || {})]);
+
+  const killHelper = (app) => app.main(() => { helpers.at(-1).kill(); });
+  // (getAppMetrics only lists this app's own processes.)
+  const killGpu = (app) => app.main(() => { process.kill(app.getAppMetrics().find((m) => m.type === 'GPU').pid); });
+  // Says that it died, without touching it.
+  const sayGpuGone = (app) => app.main(() => { app.emit('child-process-gone', {}, { type: 'GPU', reason: 'crashed', exitCode: 1 }); });
+
+  const errors = (app) => app.page(() => document.querySelectorAll('#toasts .toast.err:not(.out)').length);
+  const refuseCapture = (app) => app.page(() => { navigator.mediaDevices.getDisplayMedia = async () => { throw new Error('refused'); }; });
+
+  // Today's capture opens, but stays out of the share until window.hold is resolved.
+  const holdSwap = (app) => app.page(() => {
+    window.hold = Promise.withResolvers();
+    const open = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getDisplayMedia = async (...args) => {
+      const stream = await open(...args);
+      window.held = stream.getVideoTracks()[0];
+      await window.hold.promise;
+      return stream;
+    };
+  });
+
+  // Runs `then` in the page as soon as the native capture of the current share is
+  // lost: the swap has begun, and waits its second.
+  const whenLost = (app, then) => app.page(`() => {
+    const lost = winCapture.onLost;
+    winCapture.onLost = (...args) => { lost(...args); (${then})(); };
+  }`);
+
+  // How long today's capture may take to open in a swap, instead of SWAP_MS.
+  const swapLimit = (app, ms) => app.page((limit) => {
+    const real = window.setTimeout;
+    window.setTimeout = (run, ms, ...args) => real(run, ms === SWAP_MS ? limit : ms, ...args);
+  }, [ms]);
+
+  // Runs in the page: today's capture has taken the native one's place.
+  const SWAPPED = () => !!state.screen && !(state.screen.getVideoTracks()[0] instanceof MediaStreamTrackGenerator);
+
+  // Sharing with today's capture, because the native one failed. Nobody is told.
+  async function fellBack(t, app) {
+    const got = await captureOf(app);
+    assert.ok(got && got.kind === 'compatible' && got.why, `should have fallen back: ${JSON.stringify(got)}`);
+    assert.equal(await errors(app), 0);
+    await until('the helper to quit', async () => (await app.helpers()).running === 0, 3000);
+    t.notes.push(`why: ${got.why}`);
+  }
+
+  // The friend decodes ten pictures more than now.
+  async function picturesCome(friend, ms) {
+    const decoded = () => friend.page(async () => {
+      const p = [...state.peers.values()].find((q) => q.screenIn);
+      const pc = p && p.screenIn.peerConnection;
+      const r = pc && [...(await pc.getStats()).values()].find((s) => s.type === 'inbound-rtp' && s.kind === 'video');
+      return (r && r.framesDecoded) || 0;
+    });
+    const before = await decoded();
+    await until('new pictures at the friend', async () => await decoded() >= before + 10, ms);
+  }
+
+  // The native capture fails before its first picture.
+  async function startsCompatible(t, file, plan) {
+    const { probe, me, friend } = await room(t, 640, 360);
+    await useHelper(me, file, plan);
+    await choose(me, probe);
+    const from = Date.now();
+    await me.page(() => startShare());
+    const took = Date.now() - from;
+    await fellBack(t, me);
+    assert.ok(took < 5000, `it took ${took} ms`);
+    t.notes.push(`${took} ms`);
+    await watch(friend);
+    await picturesCome(friend, 10_000);
+  }
+
+  // Breaks the native capture during a share: in `ms` the friend has to get
+  // pictures again, through the same call.
+  async function swaps(t, me, friend, ms, breakIt) {
+    assert.deepEqual(await captureOf(me), NATIVE);
+    await watch(friend);
+    await picturesCome(friend, 15_000);
+    const callOf = () => [...state.peers.values()].map((p) => p.screenOut || p.screenIn).find(Boolean);
+    for (const app of [me, friend]) await app.page(`() => { window.theCall = (${callOf})(); }`);
+    await whenLost(me, () => { window.lostAt = performance.now(); });
+    await me.page(() => {
+      const open = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getDisplayMedia = (...args) => { window.askedAt = performance.now(); return open(...args); };
+    });
+    const from = Date.now();
+    await breakIt();
+    await me.until('the swap', SWAPPED, ms);
+    await picturesCome(friend, ms - (Date.now() - from));
+    t.notes.push(`pictures again after ${((Date.now() - from) / 1000).toFixed(1)} s`);
+    for (const app of [me, friend]) assert.equal(await app.page(`() => window.theCall === (${callOf})()`), true, 'the call was replaced');
+    const waited = Math.round(await me.page(() => window.askedAt - window.lostAt));
+    assert.ok(waited >= 900, `today's capture was asked for after ${waited} ms`);
+    await fellBack(t, me);
   }
 
   const scenarios = {
@@ -500,6 +611,196 @@ function main() {
       assert.equal((await me.helpers()).started, 0);
       await me.page(() => { stopShare(); });
       await nothingLeft(me);
+    },
+
+    'no-helper': (t) => startsCompatible(t, path.join(ROOT, 'test', 'no-such-helper.exe')),
+
+    'silent-helper': (t) => startsCompatible(t, FAKE, { start: ['T 1 640 360 4 8 12 16 20 24 28 32'] }),
+
+    // Handles that are nobody's: too high for a process to have that many.
+    'import-fails': (t) => startsCompatible(t, FAKE, {
+      start: [`T 1 640 360${' 2147483632'.repeat(8)}`, ...Array.from({ length: 40 }, (_, i) => `F 1 ${i % 8} ${i * 16667}`)]
+    }),
+
+    async 'helper-dies'(t) {
+      const { probe, me, friend } = await room(t, 640, 360);
+      await share(me, probe);
+      await swaps(t, me, friend, 5000, () => killHelper(me));
+    },
+
+    async 'helper-stalls'(t) {
+      const { probe, me, friend } = await room(t, 640, 360);
+      await sayGpuGone(me); // with no capture on, that's not the capture's fault
+      await share(me, probe);
+      // Nothing it says gets through any more. Noticing that takes 3 s.
+      await swaps(t, me, friend, 8000, () => me.main(() => { helpers.at(-1).stdout.pause(); }));
+      assert.deepEqual(await me.page(() => [state.gpuCrashed, prefs.captureCrashes]), [false, 0]);
+      // The graphics process dying was what was wrong, it turns out. That counts,
+      // and it doesn't disturb the share.
+      await sayGpuGone(me);
+      await me.until('the crash to be counted', () => state.gpuCrashed && prefs.captureCrashes === 1);
+      await picturesCome(friend, 5000);
+      await fellBack(t, me);
+      assert.equal((await me.helpers()).started, 1);
+    },
+
+    // The app's sound takes as long as the test wants, and the helper dies meanwhile.
+    async 'dies-in-setup'(t) {
+      const { probe, me, friend } = await room(t, 640, 360);
+      await choose(me, probe, { audio: true });
+      await me.page(() => {
+        const real = startAppAudioTrack;
+        startAppAudioTrack = async (id) => { window.atSound = true; await window.hold.promise; return real(id); };
+      });
+      const shareAndDie = async () => {
+        await me.page(() => { window.atSound = false; window.hold = Promise.withResolvers(); startShare(); });
+        await me.until('the sound to start', () => window.atSound);
+        assert.deepEqual(await captureOf(me), NATIVE);
+        await killHelper(me);
+        await me.until('the native capture to be given up', () => !isNative());
+        await me.page(() => { window.hold.resolve(); });
+        await me.until('the set-up to end', () => !state.shareStarting, 15_000);
+      };
+      await shareAndDie();
+      await fellBack(t, me);
+      await watch(friend);
+      await picturesCome(friend, 10_000);
+      assert.equal(await friend.page(() => [...tiles.values()][0].video.srcObject.getTracks().map((k) => k.kind).sort().join()), 'audio,video');
+      await me.page(() => { stopShare(); });
+      await nothingLeft(me);
+
+      // Today's capture fails too: the usual error, and no share.
+      await refuseCapture(me);
+      await shareAndDie();
+      await nothingLeft(me);
+      assert.equal(await errors(me), 1);
+    },
+
+    async 'gpu-dies'(t) {
+      const { probe, me, friend } = await room(t, 640, 360);
+      await share(me, probe);
+      await swaps(t, me, friend, 8000, () => killGpu(me));
+      assert.equal((await captureOf(me)).why, 'gpu');
+      const got = await received(friend), coder = await encoder(me);
+      t.notes.push(`then ${got ? got.fps : 0} fps`, `encoder ${(coder && coder.impl) || 'not reported'}`); // any will do
+      assert.deepEqual(await me.page(() => [prefs.captureCrashes, prefs.capture, notices.size]), [1, 'auto', 0]);
+      await me.page(() => { stopShare(); });
+      await nothingLeft(me);
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), { kind: 'compatible', why: null });
+      assert.equal((await me.helpers()).started, 1);
+    },
+
+    // Alone in the room, so the warm-up pair is there too. The quality changes
+    // while the app waits for the graphics process to be back.
+    async 'gpu-dies-twice'(t) {
+      const [probe, me] = await Promise.all([openProbe(t, 1920, 1080), openApp(t, 'Host')]);
+      await createRoomIn(me);
+      await me.page(() => { prefs.captureCrashes = 1; });
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      assert.equal(await me.page(() => !!warmPair), true);
+      await whenLost(me, () => { setQuality('720p30'); });
+      await killGpu(me);
+      await me.until('the swap', SWAPPED, 8000);
+      await me.until('the new quality', () => state.screen.getVideoTracks()[0].getSettings().height === 720, 5000);
+      await fellBack(t, me);
+      await sayGpuGone(me); // dies again: nothing more to say
+      await wait(300);
+      assert.deepEqual(
+        await me.page(() => [prefs.captureCrashes, JSON.parse(localStorage.getItem('gs-prefs')).capture, document.querySelectorAll('#toasts .notice').length, !!warmPair]),
+        [2, 'compatible', 1, false]);
+    },
+
+    async 'swap-fails'(t) {
+      const { probe, me, friend } = await room(t, 640, 360);
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await watch(friend);
+      await refuseCapture(me);
+      await killHelper(me);
+      await nothingLeft(me);
+      assert.equal(await errors(me), 1);
+      await friend.until('the screen to go away', () => tiles.size === 0 && ![...state.peers.values()].some((p) => p.sharing));
+    },
+
+    // Today's capture doesn't answer during the swap (10 s, made shorter here).
+    async 'swap-hangs'(t) {
+      const [probe, me] = await Promise.all([openProbe(t, 640, 360), openApp(t, 'Host')]);
+      await createRoomIn(me);
+      await holdSwap(me);
+      await swapLimit(me, 1000);
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await killHelper(me);
+      await nothingLeft(me);
+      assert.equal(await errors(me), 1);
+      // The next share isn't held up, nor disturbed by what arrives late.
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await me.page(() => { window.hold.resolve(); });
+      await me.until('the late capture to be closed', () => !!window.held && window.held.readyState === 'ended');
+      assert.deepEqual(await captureOf(me), NATIVE);
+      assert.equal(await me.page(() => state.screen.getVideoTracks()[0].readyState), 'live');
+      assert.deepEqual(await me.helpers(), { started: 2, running: 1 });
+    },
+
+    async 'stop-in-swap'(t) {
+      const [probe, me] = await Promise.all([openProbe(t, 640, 360), openApp(t, 'Host')]);
+      await createRoomIn(me);
+      await holdSwap(me);
+      const breakNow = async () => {
+        assert.deepEqual(await captureOf(me), NATIVE);
+        await killHelper(me);
+        await me.until('the swap', () => !!window.held);
+      };
+      const letGo = async () => {
+        await me.page(() => { window.hold.resolve(); });
+        await me.until('the late capture to be closed', () => window.held.readyState === 'ended');
+      };
+      // Stopped while the swap waits its second: today's capture is never opened.
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await whenLost(me, () => { stopShare(); });
+      await killHelper(me);
+      await nothingLeft(me);
+      await share(me, probe); // the old swap is over by the time this one is up
+      assert.equal(await me.page(() => !!window.held), false, 'it was opened anyway');
+
+      // Stopped while it opens. Sharing again waits for the old swap to be over.
+      await breakNow();
+      await me.page(() => { stopShare(); });
+      await nothingLeft(me);
+      await me.page(() => { startShare(); });
+      await wait(500);
+      assert.equal((await me.helpers()).started, 2);
+      await letGo();
+      await me.until('the new share', () => !!state.screen && !state.shareStarting);
+      assert.deepEqual(await me.helpers(), { started: 3, running: 1 });
+
+      await me.page(() => { window.hold = Promise.withResolvers(); window.held = null; });
+      await breakNow();
+      await me.page(() => { leave(); });
+      await letGo();
+      await nothingLeft(me);
+      assert.equal(await errors(me), 0);
+    },
+
+    async 'join-in-swap'(t) {
+      const [probe, me, friend] = await Promise.all([openProbe(t, 640, 360), openApp(t, 'Host'), openApp(t, 'Friend', FRIEND_APP)]);
+      const code = await createRoomIn(me);
+      await share(me, probe);
+      assert.deepEqual(await captureOf(me), NATIVE);
+      await holdSwap(me);
+      await swapLimit(me, 60_000); // however long the friend takes
+      await killHelper(me);
+      await me.until('the swap', () => !!window.held);
+      await join(friend, code, me);
+      await watch(friend);
+      await me.page(() => { window.hold.resolve(); });
+      await me.until('the swap to end', SWAPPED);
+      await picturesCome(friend, 10_000);
+      await fellBack(t, me);
     },
   };
 

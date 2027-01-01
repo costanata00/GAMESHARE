@@ -347,6 +347,9 @@ const PT = {
   'Share': 'Compartilhar',
   'Couldn’t capture that. On a Mac, allow GameShare under System Settings › Privacy › Screen Recording.':
     'Não foi possível capturar isso. No Mac, permita o GameShare em Ajustes do Sistema › Privacidade › Gravação de Tela.',
+  'Window capture set to compatible': 'Captura de janelas em modo compatível',
+  'The new capture made the graphics driver restart twice. You can turn it back on in Settings → Sharing.':
+    'A captura nova fez o driver de vídeo reiniciar duas vezes. Você pode ligá-la de novo em Configurações → Compartilhamento.',
   'Sharing without sound: {why}.': 'Compartilhando sem som: {why}.',
   'it only works on Windows': 'só funciona no Windows',
   'it needs Windows 10 version 2004 or newer': 'precisa do Windows 10 versão 2004 ou mais novo',

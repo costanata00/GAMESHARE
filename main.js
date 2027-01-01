@@ -639,10 +639,17 @@ app.on('before-quit', stopAppAudio);
  * Shared windows on Windows: GameShareCapture.exe captures them and each
  * picture goes to the page as a texture (see capture.js, window-capture.js).
  * When this can't be used, the page goes back to getDisplayMedia. One at a time. */
-let capture = null; // the current one, also while it starts: { stopper, quality }
+let capture = null; // the current one, also while it starts: { stopper, quality, lose }
 const canCapture = process.platform === 'win32' && process.arch === 'x64';
 const graphics = cardFinder((type) => app.getGPUInfo(type));
-app.on('child-process-gone', (_e, details) => { if (details.type === 'GPU') graphics.forget(); });
+app.on('child-process-gone', (_e, details) => {
+  if (details.type !== 'GPU') return;
+  graphics.forget();
+  if (capture) capture.lose('gpu');
+  // Also without a capture: it may have failed a moment ago, from the same
+  // trouble. Whether it's to blame is up to the page, which knows.
+  if (win && !win.isDestroyed()) win.webContents.send('gpu-gone');
+});
 
 function stopCapture() {
   if (capture) capture.stopper.abort();
@@ -664,7 +671,16 @@ ipcMain.handle('capture-start', async (event, sourceId, quality, no) => {
   if (!m || !offered.has(sourceId)) return { ok: false, error: 'not a window from the list' };
   if (!validQuality(quality)) return { ok: false, error: 'bad quality' };
   const page = event.sender;
-  const mine = capture = { stopper: new AbortController(), quality() {} };
+  const mine = capture = {
+    stopper: new AbortController(),
+    quality() {},
+    // It ended, and not because the page said so.
+    lose(reason, detail) {
+      if (capture !== mine) return;
+      stopCapture(); // nothing to stop if it was the helper that ended it
+      if (!page.isDestroyed()) page.send('capture-ended', no, reason, detail);
+    }
+  };
   let started;
   try {
     const gpu = standIn ? null : await graphics.find(); // the page gives up after 3 s, whatever happens here
@@ -675,11 +691,7 @@ ipcMain.handle('capture-start', async (event, sourceId, quality, no) => {
       exe, hwnd: m[1], pid: process.pid, fps: quality.fps, height: quality.height, gpu, sharedTexture,
       signal: mine.stopper.signal,
       deliver: (imported) => sharedTexture.sendSharedTexture({ frame: page.mainFrame, importedSharedTexture: imported }, no),
-      onEnd(reason, detail) {
-        if (capture !== mine) return;
-        capture = null;
-        if (!page.isDestroyed()) page.send('capture-ended', no, reason, detail);
-      }
+      onEnd: mine.lose
     });
   } catch (e) { started = { ok: false, error: e.message }; }
   if (!started.ok) {
